@@ -13,6 +13,7 @@ import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Combobox } from "@/components/ui/combobox";
 import { OtpInput } from "@/components/ui/otp-input";
+import { ResendCode } from "@/components/ResendCode";
 import { cn, isValidEmail, isValidPhone, positionLabel, sanitizePhoneInput } from "@/lib/utils";
 import type { ElectivePosition } from "@/types";
 
@@ -658,6 +659,7 @@ export function SignupPage() {
                 <Button type="button" variant="outline" onClick={() => setStep("details")} disabled={busy}>
                   Back
                 </Button>
+                <ResendCode phoneNumber={phone} disabled={busy} onSent={(otp) => setCode(otp ?? "")} />
               </form>
             )}
 
