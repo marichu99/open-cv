@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { shrinkForUpload } from "@/lib/image";
 import { Link } from "react-router-dom";
 import { toast } from "sonner";
 import { Loader2 } from "lucide-react";
@@ -146,24 +147,62 @@ function UploadForm() {
   const countiesReady = counties.length > 0;
   const sidebarReady = positionsReady && countiesReady;
 
+  // Timing as the agent experiences it, from the "Upload & extract" click.
+  // Measured with the browser's own monotonic clock (so phone clock drift
+  // doesn't matter) and reported back once the extracted figures are on
+  // screen — logged server-side as `client_timing` next to upload_summary.
+  const uploadTiming = useRef<{
+    start: number; responseMs?: number; fileKb: number; fileType: string; originalKb: number; shrinkMs: number;
+  } | null>(null);
+
+  function reportTiming(submission: FormSubmission) {
+    const t = uploadTiming.current;
+    if (!t) return;
+    uploadTiming.current = null;
+    api
+      .post(`/api/submissions/${submission.id}/client-timing`, {
+        click_to_response_ms: Math.round(t.responseMs ?? 0),
+        click_to_result_ms: Math.round(performance.now() - t.start),
+        file_kb: t.fileKb,
+        original_kb: t.originalKb,
+        shrink_ms: Math.round(t.shrinkMs),
+        file_type: t.fileType,
+        status: submission.status,
+      })
+      .catch(() => {}); // diagnostics only — never bother the agent about it
+  }
+
   async function upload() {
     if (!file || !stationId || !selectedPositionId) {
       toast.error("Pick a station, a race, and choose a photo first");
       return;
     }
+    const clickedAt = Date.now();
+    const start = performance.now();
     setBusy(true);
     setPreview(null);
     setCorrections({});
     try {
+      const toSend = await shrinkForUpload(file);
+      uploadTiming.current = {
+        start,
+        shrinkMs: performance.now() - start,
+        originalKb: Math.round(file.size / 1024),
+        fileKb: Math.round(toSend.size / 1024),
+        fileType: toSend.type || "unknown",
+      };
       const form = new FormData();
       form.append("station_id", stationId);
       form.append("position_id", selectedPositionId);
-      form.append("image", file);
+      form.append("image", toSend);
       const res = await api.post<FormSubmission>("/api/submissions/draft", form, {
-        headers: { "Content-Type": "multipart/form-data" },
+        headers: { "Content-Type": "multipart/form-data", "X-Client-Clicked-At": String(clickedAt) },
       });
+      if (uploadTiming.current) uploadTiming.current.responseMs = performance.now() - uploadTiming.current.start;
       setPreview(res.data);
+      if (res.data.status !== "processing") reportTiming(res.data);
     } catch (err) {
+      uploadTiming.current = null;
       toast.error(err instanceof Error ? err.message : "Upload failed");
     } finally {
       setBusy(false);
@@ -187,7 +226,10 @@ function UploadForm() {
     async function refresh() {
       try {
         const res = await api.get<FormSubmission>(`/api/submissions/${submissionId}`);
-        if (!cancelled && res.data.status !== "processing") setPreview(res.data);
+        if (!cancelled && res.data.status !== "processing") {
+          setPreview(res.data);
+          reportTiming(res.data);
+        }
       } catch {
         // transient — the next poll (or the socket event) will retry
       }

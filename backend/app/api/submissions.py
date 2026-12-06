@@ -1,3 +1,4 @@
+import logging
 import mimetypes
 import os
 import re
@@ -12,6 +13,7 @@ from app.models.submission import FORM_LEVEL_LETTERS, TALLIED_STATUSES
 from app.services.storage import LocalStorage, GCSStorage
 from app.services.dedup import find_existing_approved, supersede
 from app.services.extraction_queue import enqueue_extraction
+from app.services.pipeline_log import pipeline_run
 from app.services.pdf import is_pdf, pdf_first_page_to_image
 from app.services.image_quality import looks_blank
 from app.utils.caching import cache_control
@@ -80,6 +82,30 @@ def _arithmetic_ok(submission: FormSubmission) -> bool:
 @bp.post("/draft")
 @jwt_required()
 def create_draft():
+    # One `upload_summary` log line per request with per-step timings — see
+    # services/pipeline_log.py. When extraction runs inline (no Cloud Tasks
+    # queue) its own `extraction_summary` line is logged inside `enqueue`.
+    with pipeline_run("upload_summary") as run:
+        run.add(click_to_server_ms=_ms_since_client_click())
+        # The multipart body is only pulled off the socket when first read,
+        # so this step is roughly the photo's network transfer time.
+        with run.step("receive_upload"):
+            request.files  # noqa: B018 — forces the body to be read and parsed
+        return _create_draft(run)
+
+
+def _ms_since_client_click() -> int | None:
+    """From the agent's "Upload & extract" click (X-Client-Clicked-At, epoch
+    ms from the browser) until this request reached the app. Uses the
+    phone's wall clock, so it's off by however far that clock drifts — the
+    exact client-side figures come from the client-timing report below."""
+    raw = request.headers.get("X-Client-Clicked-At", "")
+    if not raw.isdigit():
+        return None
+    return int(datetime.now(timezone.utc).timestamp() * 1000) - int(raw)
+
+
+def _create_draft(run):
     if "image" not in request.files:
         raise ApiError("image file is required")
 
@@ -127,17 +153,27 @@ def create_draft():
             status_code=403,
         )
 
+    run.add(agent=agent.id, station=station.id, form_type=form_type)
+    return _store_and_enqueue(run, agent, station, position, form_type, captured_at_raw)
+
+
+def _store_and_enqueue(run, agent, station, position, form_type, captured_at_raw):
     upload = request.files["image"]
+    run.add(upload_kb=round((request.content_length or 0) / 1024), mimetype=upload.mimetype, is_pdf=is_pdf(upload))
     if is_pdf(upload):
         try:
-            upload = pdf_first_page_to_image(upload)
+            with run.step("pdf_to_image"):
+                upload = pdf_first_page_to_image(upload)
         except ValueError as exc:
             raise ApiError(f"Could not process PDF: {exc}")
 
     storage = LocalStorage(current_app.config["UPLOAD_DIR"])
-    image_path, sha256 = storage.save(upload)
+    with run.step("save_local"):
+        image_path, sha256 = storage.save(upload)
 
-    if looks_blank(image_path):
+    with run.step("blank_check"):
+        blank = looks_blank(image_path)
+    if blank:
         try:
             os.remove(image_path)
         except OSError:
@@ -147,9 +183,10 @@ def create_draft():
             status_code=422,
         )
 
-    existing = FormSubmission.query.filter_by(
-        station_id=station.id, form_type=form_type, image_sha256=sha256
-    ).first()
+    with run.step("duplicate_lookup"):
+        existing = FormSubmission.query.filter_by(
+            station_id=station.id, form_type=form_type, image_sha256=sha256
+        ).first()
     if existing:
         if existing.status not in ("draft", "processing", "extraction_failed"):
             raise ApiError("This exact image has already been uploaded for this station/form", status_code=409)
@@ -165,12 +202,16 @@ def create_draft():
         # constraint on (station_id, form_type, image_sha256) means the new
         # upload can't coexist with any of these, so replace rather than
         # block with a misleading "already uploaded" error.
+        run.add(replaced_previous=existing.status)
         db.session.delete(existing)
         db.session.flush()
 
+    # The on-disk copy extraction can read directly — saves re-downloading
+    # from GCS when extraction runs inline right after this.
+    local_copy = image_path
     if current_app.config["STORAGE_BACKEND"] == "gcs":
-        object_name = GCSStorage(current_app.config["GCS_BUCKET_NAME"]).upload(image_path, sha256)
-        os.remove(image_path)
+        with run.step("gcs_upload"):
+            object_name = GCSStorage(current_app.config["GCS_BUCKET_NAME"]).upload(image_path, sha256)
         image_path = object_name
 
     submission = FormSubmission(
@@ -183,15 +224,28 @@ def create_draft():
         captured_at=datetime.fromisoformat(captured_at_raw) if captured_at_raw else None,
         status="processing",
     )
-    db.session.add(submission)
-    db.session.commit()
+    with run.step("db_insert"):
+        db.session.add(submission)
+        db.session.commit()
+    run.add(submission=submission.id)
 
     # Runs synchronously inline unless a Cloud Tasks queue is configured
     # (app/services/extraction_queue.py) — either way, submission.to_dict()
     # below correctly reflects whatever state it's in by the time this
     # returns: already-resolved "draft"/"extraction_failed" when run
     # inline, or still "processing" when genuinely dispatched to a queue.
-    enqueue_extraction(str(submission.id))
+    inline = not (current_app.config["CLOUD_TASKS_QUEUE"] and current_app.config["EXTRACTION_WORKER_URL"])
+    run.add(extraction="inline" if inline else "queued")
+    try:
+        with run.step("enqueue"):  # inline mode: this is the whole extraction
+            enqueue_extraction(str(submission.id), local_path=local_copy)
+    finally:
+        if local_copy != image_path:  # GCS holds the real copy; this was only a temp file
+            try:
+                os.remove(local_copy)
+            except OSError:
+                pass
+    run.outcome = submission.status
 
     return jsonify(submission.to_dict()), 202
 
@@ -456,6 +510,32 @@ def discrepancy_report():
             if groups[key]
         ],
     })
+
+
+_CLIENT_TIMING_INTS = ("click_to_response_ms", "click_to_result_ms", "shrink_ms", "original_kb", "file_kb")
+
+
+@bp.post("/<uuid:submission_id>/client-timing")
+@jwt_required()
+def client_timing(submission_id):
+    """The browser's own measurement of how long the agent waited, from the
+    "Upload & extract" click until the response arrived and until the
+    extracted figures were on screen. Logged only (one `client_timing` line,
+    joinable to upload_summary/extraction_summary on submission=) — nothing
+    is stored, and a bad payload is simply dropped."""
+    submission = db.session.get(FormSubmission, submission_id)
+    if not submission or str(submission.agent_id) != str(get_jwt_identity()):
+        raise ApiError("Not found", status_code=404)
+    data = request.get_json(silent=True) or {}
+    fields = {k: int(data[k]) for k in _CLIENT_TIMING_INTS
+              if isinstance(data.get(k), (int, float)) and 0 <= data[k] < 3_600_000}
+    for k in ("file_type", "status"):
+        if isinstance(data.get(k), str):
+            fields[k] = re.sub(r"[^\w./+-]", "", data[k])[:40] or "-"
+    logging.getLogger("tally333.pipeline").info(
+        "client_timing submission=%s %s", submission.id, " ".join(f"{k}={v}" for k, v in fields.items())
+    )
+    return jsonify(status="ok")
 
 
 @bp.get("/<uuid:submission_id>")
