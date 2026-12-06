@@ -1,7 +1,6 @@
 import { ArrowLeft, Download } from "lucide-react";
 import { useSubmission, useSubmissionImage } from "@/lib/hooks";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from "@/components/ui/dialog";
-import { Badge } from "@/components/ui/badge";
 import { Separator } from "@/components/ui/separator";
 import { VerificationLogList } from "@/components/dashboard/VerificationLogList";
 import { cn } from "@/lib/utils";
@@ -77,7 +76,7 @@ export function SubmissionAuditPanel({
                 {submission.station_name} — Form {submission.form_type}
               </DialogTitle>
               <DialogDescription>
-                Uploaded by {submission.agent_name} · overall confidence {submission.ocr_confidence_avg?.toFixed(0)}%
+                Uploaded by {submission.agent_name}
               </DialogDescription>
             </DialogHeader>
 
@@ -110,7 +109,6 @@ export function SubmissionAuditPanel({
                 {submission.vote_records?.map((v) => (
                   <div key={v.id} className="flex items-center gap-3">
                     <span className="flex-1 text-sm">{v.candidate_name}</span>
-                    <Badge variant={v.field_confidence < 85 ? "warning" : "success"}>{v.field_confidence.toFixed(0)}%</Badge>
                     {v.manually_overridden && (
                       <span className="font-mono tabular-nums text-muted-foreground line-through decoration-1">
                         {v.votes_detected}

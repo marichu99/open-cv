@@ -26,7 +26,6 @@ export function SubmissionsTable({
           <TableHead>Station</TableHead>
           <TableHead>Form</TableHead>
           <TableHead>Agent</TableHead>
-          <TableHead className="text-right">Confidence</TableHead>
           <TableHead>Status</TableHead>
           <TableHead />
         </TableRow>
@@ -37,7 +36,6 @@ export function SubmissionsTable({
             <TableCell className="font-medium">{s.station_name}</TableCell>
             <TableCell>{s.form_type}</TableCell>
             <TableCell className="text-muted-foreground">{s.agent_name}</TableCell>
-            <TableCell className="text-right font-mono tabular-nums">{s.ocr_confidence_avg?.toFixed(0) ?? "—"}%</TableCell>
             <TableCell>
               <div className="flex flex-wrap items-center gap-1.5">
                 <Badge variant={SUBMISSION_STATUS_VARIANT[s.status] ?? "neutral"}>{s.status.replace("_", " ")}</Badge>
@@ -53,7 +51,7 @@ export function SubmissionsTable({
         ))}
         {submissions.length === 0 && (
           <TableRow>
-            <TableCell colSpan={6} className="py-8 text-center text-muted-foreground">
+            <TableCell colSpan={5} className="py-8 text-center text-muted-foreground">
               {emptyLabel}
             </TableCell>
           </TableRow>
