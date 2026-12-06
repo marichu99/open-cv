@@ -1,0 +1,46 @@
+# Production compose file for the VM deployment. Copied to ~/tally333/ on
+# every deploy by deploy/remote-deploy.sh (relative paths below are relative
+# to that directory, where the server-only .env and service_account.json
+# live). See docs/DEPLOYMENT.md.
+name: tally333
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: tally333
+      POSTGRES_DB: tally333
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tally333"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+  backend:
+    build: ./backend
+    env_file: [.env]
+    ports: ["127.0.0.1:8096:8080"]
+    volumes:
+      - uploads:/app/instance/uploads
+      - ./service_account.json:/app/service_account.json:ro
+    depends_on:
+      db: {condition: service_healthy}
+      redis: {condition: service_started}
+    restart: unless-stopped
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        VITE_API_URL: https://tally.trovana-hub.com
+        VITE_SOCKET_URL: https://tally.trovana-hub.com
+    ports: ["127.0.0.1:8095:80"]
+    volumes:
+      - ./nginx.prod.conf:/etc/nginx/conf.d/default.conf:ro
+    restart: unless-stopped
+volumes:
+  pgdata:
+  uploads:
