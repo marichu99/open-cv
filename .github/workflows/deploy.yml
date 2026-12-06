@@ -1,148 +1,113 @@
 name: Deploy
 
-# Runs whenever a PR merges to main (a merge is just a push to main from
-# GitHub's point of view) or on manual trigger.
+# Every merge to main (a push, from GitHub's point of view) is tested, then
+# deployed to the VM that serves https://tally.trovana-hub.com. Can also be
+# run by hand from the Actions tab.
+#
+# Replaces the old serverless pipeline (Cloud Run api/realtime/extraction
+# worker + Cloud Run Job migrations + Firebase Hosting in project-x-477317).
+# Production is now one VM running docker compose — see docs/DEPLOYMENT.md,
+# "CI/CD: GitHub Actions → VM".
 on:
   push:
     branches: [main]
   workflow_dispatch: {}
 
-env:
-  PROJECT_ID: project-x-477317
-  REGION: us-central1
-  # WIF principal that authenticates this workflow — see docs/DEPLOYMENT.md
-  # "CI/CD" for how this pool/provider/service-account were provisioned.
-  WORKLOAD_IDENTITY_PROVIDER: projects/82161509094/locations/global/workloadIdentityPools/github-actions-pool/providers/github-actions-provider
-  DEPLOYER_SA: github-actions-deployer@project-x-477317.iam.gserviceaccount.com
-
-# Cancel an in-flight deploy if another push lands on main before it finishes
-# — never want two deploys racing to update the same Cloud Run services.
+# Deploys queue rather than cancel: a half-finished deploy should finish.
 concurrency:
   group: deploy-main
   cancel-in-progress: false
 
+permissions:
+  contents: read
+
 jobs:
-  deploy-backend:
+  backend-tests:
     runs-on: ubuntu-latest
-    permissions:
-      id-token: write   # required to mint the OIDC token WIF exchanges
-      contents: read
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: tally333
+          POSTGRES_PASSWORD: tally333
+          POSTGRES_DB: tally333_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U tally333"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      TEST_DATABASE_URL: postgresql+psycopg2://tally333:tally333@localhost:5432/tally333_test
     steps:
       - uses: actions/checkout@v4
-
-      - id: auth
-        uses: google-github-actions/auth@v2
+      - uses: actions/setup-python@v5
         with:
-          workload_identity_provider: ${{ env.WORKLOAD_IDENTITY_PROVIDER }}
-          service_account: ${{ env.DEPLOYER_SA }}
+          python-version: "3.11"   # matches backend/Dockerfile
+          cache: pip
+          cache-dependency-path: |
+            backend/requirements.txt
+            backend/requirements-dev.txt
+      - run: pip install -r requirements.txt -r requirements-dev.txt
+      - run: python -m pytest -q
 
-      - uses: google-github-actions/setup-gcloud@v2
-
-      # Build directly in the runner and push straight to Artifact Registry
-      # rather than `gcloud builds submit` (Cloud Build): that command
-      # uploads source to an auto-created legacy staging bucket
-      # (`PROJECT_ID_cloudbuild`) that a scoped custom service account isn't
-      # implicitly granted access to — it errors "user is forbidden from
-      # accessing the bucket" unless you widen the SA's IAM further. Building
-      # locally in the runner needs nothing beyond artifactregistry.writer,
-      # which the deployer SA already has.
-      #
-      # One image serves tally333-api, tally333-realtime, and
-      # tally333-extraction-worker — see docker-entrypoint.sh's SERVICE_ROLE
-      # switch. Tag with the commit SHA (not `latest`) so every deployed
-      # revision is traceable back to the exact commit, and `gcloud run
-      # services update-traffic --to-revisions` can roll back precisely.
-      - name: Build and push image
-        run: |
-          gcloud auth configure-docker "${{ env.REGION }}-docker.pkg.dev" --quiet
-          docker build -t "${{ env.REGION }}-docker.pkg.dev/${{ env.PROJECT_ID }}/tally333/backend:${{ github.sha }}" ./backend
-          docker push "${{ env.REGION }}-docker.pkg.dev/${{ env.PROJECT_ID }}/tally333/backend:${{ github.sha }}"
-
-      # tally333-db-migrate (see docs/DEPLOYMENT.md) is a standing Cloud Run
-      # Job reused across deploys rather than recreated — left pointed at
-      # whatever image it last ran, it silently drifts behind every new
-      # commit (gcloud run jobs execute has no --image override, so an
-      # un-updated job just re-runs old migration code against the new
-      # schema expectations, no-ops, and reports success). Repointing it at
-      # this build right before running it, every deploy, is what keeps
-      # `flask db upgrade` actually current instead of an inert no-op — see
-      # the incident in issue #24. Runs before the services below so a new
-      # revision never queries a column the DB doesn't have yet.
-      - name: Run database migration
-        run: |
-          gcloud run jobs update tally333-db-migrate \
-            --image "${{ env.REGION }}-docker.pkg.dev/${{ env.PROJECT_ID }}/tally333/backend:${{ github.sha }}" \
-            --region "${{ env.REGION }}" \
-            --quiet
-          gcloud run jobs execute tally333-db-migrate \
-            --region "${{ env.REGION }}" \
-            --wait
-
-      # All three share the image but are separate Cloud Run *services* with
-      # independent revision history — deploying tally333-api does NOT
-      # redeploy tally333-realtime or tally333-extraction-worker. Redeploying
-      # all three here is exactly the fix for the gotcha documented in
-      # docs/DEPLOYMENT.md ("tally333-extraction-worker is a separate
-      # deployment ... does not get redeployed by 'redeploy the backend'").
-      #
-      # Only --image is passed: gcloud run deploy is incremental and keeps
-      # every other setting (env vars, secrets, memory, VPC connector) from
-      # each service's current revision untouched.
-      - name: Deploy tally333-api
-        run: |
-          gcloud run deploy tally333-api \
-            --image "${{ env.REGION }}-docker.pkg.dev/${{ env.PROJECT_ID }}/tally333/backend:${{ github.sha }}" \
-            --region "${{ env.REGION }}" \
-            --quiet
-
-      - name: Deploy tally333-realtime
-        run: |
-          gcloud run deploy tally333-realtime \
-            --image "${{ env.REGION }}-docker.pkg.dev/${{ env.PROJECT_ID }}/tally333/backend:${{ github.sha }}" \
-            --region "${{ env.REGION }}" \
-            --quiet
-
-      - name: Deploy tally333-extraction-worker
-        run: |
-          gcloud run deploy tally333-extraction-worker \
-            --image "${{ env.REGION }}-docker.pkg.dev/${{ env.PROJECT_ID }}/tally333/backend:${{ github.sha }}" \
-            --region "${{ env.REGION }}" \
-            --quiet
-
-  deploy-frontend:
+  frontend-build:
     runs-on: ubuntu-latest
-    permissions:
-      id-token: write
-      contents: read
+    defaults:
+      run:
+        working-directory: frontend
     steps:
       - uses: actions/checkout@v4
-
-      - uses: google-github-actions/auth@v2
-        with:
-          workload_identity_provider: ${{ env.WORKLOAD_IDENTITY_PROVIDER }}
-          service_account: ${{ env.DEPLOYER_SA }}
-
       - uses: actions/setup-node@v4
         with:
           node-version: 20
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run build   # tsc type-check + vite build; the VM rebuilds the image itself
 
-      # Vite bakes VITE_API_URL/VITE_SOCKET_URL into the JS bundle at build
-      # time (see docs/DEPLOYMENT.md's "Gotcha" section) — a plain runtime
-      # env var wouldn't do anything, the frontend must be rebuilt whenever
-      # either URL changes. Override via repo Settings -> Secrets and
-      # variables -> Actions -> Variables if these ever change; the `||`
-      # fallback keeps this workflow runnable before that's set up.
-      - name: Build
-        working-directory: frontend
+  deploy:
+    needs: [backend-tests, frontend-build]
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: https://tally.trovana-hub.com
+    steps:
+      - uses: actions/checkout@v4
+
+      # DEPLOY_SSH_KEY can only run deploy/remote-deploy.sh on the VM (it's
+      # the key's forced command in authorized_keys) — no shell access.
+      # DEPLOY_KNOWN_HOSTS pins the VM's host key so a spoofed host can't
+      # receive the code.
+      - name: Configure SSH
         env:
-          VITE_API_URL: ${{ vars.VITE_API_URL || 'https://8-232-246-179.nip.io' }}
-          VITE_SOCKET_URL: ${{ vars.VITE_SOCKET_URL || 'https://tally333-realtime-82161509094.us-central1.run.app' }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
         run: |
-          npm ci
-          npm run build
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
 
-      - name: Deploy to Firebase Hosting
-        working-directory: frontend
+      # Ships exactly the committed tree (git archive: no .env, node_modules
+      # or other untracked files) and lets the server build, migrate,
+      # restart the backend + frontend containers and health-check them.
+      # The step fails if the server reports either container unhealthy.
+      - name: Deploy to VM
+        env:
+          DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ vars.DEPLOY_USER }}
         run: |
-          npm install -g firebase-tools
-          firebase deploy --only hosting --project "${{ env.PROJECT_ID }}" --non-interactive
+          git archive --format=tar.gz HEAD backend frontend deploy \
+            | ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+                -o ServerAliveInterval=30 \
+                "$DEPLOY_USER@$DEPLOY_HOST" "deploy $GITHUB_SHA"
+
+      - name: Check the public site
+        run: |
+          for path in /api/health /; do
+            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "https://tally.trovana-hub.com$path")
+            echo "$path -> $code"
+            [ "$code" = 200 ]
+          done

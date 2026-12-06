@@ -1,4 +1,84 @@
-# Deployment target: Google Cloud
+# Deployment
+
+## Production today: one VM + docker compose
+
+Since December 2026, https://tally.trovana-hub.com runs on a single GCE VM
+(Debian 13, shared with other apps) as a docker compose project in
+`~/tally333`:
+
+| Service | Image | Listens on |
+|---|---|---|
+| `backend` | built from `backend/` (gunicorn + eventlet, Socket.IO, inline extraction) | 127.0.0.1:8096 |
+| `frontend` | built from `frontend/`, served by nginx with `deploy/nginx.prod.conf` | 127.0.0.1:8095 |
+| `db` | postgres:16-alpine, volume `pgdata` | internal |
+| `redis` | redis:7-alpine | internal |
+
+Caddy on the host terminates TLS for `tally.trovana-hub.com` and proxies to
+the two ports above. Uploaded images go to the GCS bucket named in `.env`.
+Extraction runs inline in the upload request (no Cloud Tasks queue is
+configured), so the `extraction_summary` and `upload_summary` log lines for
+one upload appear together.
+
+Files that exist **only on the server** (never in git): `~/tally333/.env`
+(secrets, DB password, Anthropic key, SMTP) and
+`~/tally333/service_account.json` (GCS credentials). Everything else
+there is overwritten from the repo on each deploy:
+`deploy/docker-compose.prod.yml` and `deploy/nginx.prod.conf` are copied to
+the root of `~/tally333`.
+
+### CI/CD: GitHub Actions → VM
+
+`.github/workflows/deploy.yml` runs on every push to `main` (each merged PR)
+and can be started by hand from the Actions tab:
+
+1. **backend-tests**: `pytest` against a Postgres service container.
+2. **frontend-build**: `npm ci && npm run build` (TypeScript type-check + Vite).
+3. **deploy** (only if both pass): `git archive` of `backend/`,
+   `frontend/` and `deploy/` is piped over SSH to the VM, where
+   `deploy/remote-deploy.sh` mirrors it into `~/tally333`, builds both
+   images, runs `flask db upgrade` with the new backend image, recreates the
+   `backend` and `frontend` containers, waits for both to answer their
+   health checks, records the commit in `~/tally333/DEPLOYED_SHA`, and
+   prunes build cache. The job then checks the public URLs.
+
+The deploy SSH key can do nothing except run that script: its line in the
+VM's `~/.ssh/authorized_keys` is
+
+    command="/home/mabera/tally333/remote-deploy.sh",no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty ssh-ed25519 AAAA… tally333-github-deploy
+
+so the script on the server, not the copy in the repo, is what runs. **After
+changing `deploy/remote-deploy.sh`, reinstall it**:
+
+    scp deploy/remote-deploy.sh <vm>:tally333/remote-deploy.sh
+    ssh <vm> chmod 755 tally333/remote-deploy.sh
+
+GitHub configuration (Settings → Secrets and variables → Actions):
+
+| Name | Kind | Value |
+|---|---|---|
+| `DEPLOY_SSH_KEY` | secret | private half of the deploy key above |
+| `DEPLOY_KNOWN_HOSTS` | secret | `ssh-keyscan -t ed25519 <vm-ip>` output, pinning the VM's host key |
+| `DEPLOY_HOST` | variable | VM IP |
+| `DEPLOY_USER` | variable | `mabera` |
+
+**Which commit is live?** `ssh <vm> cat tally333/DEPLOYED_SHA`.
+**Roll back:** revert the bad commit on `main` (or re-run the deploy job of
+an earlier successful workflow run). Each deploy rebuilds from that commit's
+tree. **Deploy by hand** (e.g. GitHub is down), from a checkout:
+
+    sha=$(git rev-parse HEAD)
+    git archive --format=tar.gz HEAD backend frontend deploy \
+      | ssh <vm> "SSH_ORIGINAL_COMMAND='deploy $sha' tally333/remote-deploy.sh"
+
+---
+
+# Previous target: Google Cloud serverless (retired)
+
+> **Historical.** Everything below describes the earlier Cloud Run / Cloud
+> SQL / Memorystore / Cloud Tasks / Firebase Hosting setup in project
+> `project-x-477317`. That project's billing is closed and nothing below is
+> deployed or maintained any more. Kept for reference if the app ever needs
+> the 50,000-user scale-out again.
 
 This is the intended production architecture. Most of it is still just the
 plan to review before running `gcloud`/`terraform apply` — but as of
