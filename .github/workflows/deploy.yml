@@ -102,7 +102,13 @@ jobs:
           git archive --format=tar.gz HEAD backend frontend deploy \
             | ssh -i ~/.ssh/deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
                 -o ServerAliveInterval=30 \
-                "$DEPLOY_USER@$DEPLOY_HOST" "deploy $GITHUB_SHA"
+                "$DEPLOY_USER@$DEPLOY_HOST" "deploy $GITHUB_SHA" \
+            | tee deploy.log
+          # remote-deploy.sh updates itself from the commit when it differs;
+          # this confirms the server ended up running this commit's version.
+          want=$(sha256sum deploy/remote-deploy.sh | cut -c1-12)
+          grep -q "remote-deploy.sh $want, matches the repo" deploy.log \
+            || { echo "::error::server's remote-deploy.sh doesn't match the repo ($want)"; exit 1; }
 
       - name: Check the public site
         run: |

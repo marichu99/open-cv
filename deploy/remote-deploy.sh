@@ -13,10 +13,16 @@
 #         the backend + frontend containers, and fails unless both come up
 #         healthy.
 #
-# Because it's a forced command, editing this file in the repo does NOT
-# change what runs — reinstall it on the server (see docs/DEPLOYMENT.md,
-# "CI/CD: GitHub Actions → VM").
+# Keeps itself in sync with the repo: every deploy compares this file with
+# deploy/remote-deploy.sh in the commit being deployed and, if they differ,
+# installs the repo's version and re-runs it before doing anything else. So
+# the server always runs the script from the commit it deploys. (This gives
+# the key no new power: it already ships code that runs as root via sudo
+# docker compose.) Only the very first install is manual — see
+# docs/DEPLOYMENT.md, "CI/CD: GitHub Actions → VM".
 set -euo pipefail
+
+SELF="$HOME/tally333/remote-deploy.sh"   # the path pinned in authorized_keys
 
 APP_DIR="$HOME/tally333"
 COMPOSE=(sudo docker compose -f "$APP_DIR/docker-compose.prod.yml")
@@ -32,17 +38,41 @@ if [[ "$verb" != "deploy" || ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
   exit 2
 fi
 
-# One deploy at a time, even if two CI runs overlap.
-exec 9>"$APP_DIR/.deploy.lock"
-flock -w 600 9 || { echo "another deploy is still running" >&2; exit 1; }
+if [[ -n "${REMOTE_DEPLOY_STAGE:-}" ]]; then
+  # Re-run of a freshly installed copy of this script (see below): the bundle
+  # is already unpacked, and the deploy lock is still held on inherited fd 9.
+  stage="$REMOTE_DEPLOY_STAGE"
+  trap 'rm -rf "$stage"' EXIT
+else
+  # One deploy at a time, even if two CI runs overlap.
+  exec 9>"$APP_DIR/.deploy.lock"
+  flock -w 600 9 || { echo "another deploy is still running" >&2; exit 1; }
 
-stage="$(mktemp -d)"
-trap 'rm -rf "$stage"' EXIT
-tar -xz -C "$stage"
-for f in backend/Dockerfile frontend/Dockerfile deploy/docker-compose.prod.yml deploy/nginx.prod.conf; do
+  stage="$(mktemp -d)"
+  trap 'rm -rf "$stage"' EXIT
+  tar -xz -C "$stage"
+fi
+for f in backend/Dockerfile frontend/Dockerfile deploy/docker-compose.prod.yml deploy/nginx.prod.conf deploy/remote-deploy.sh; do
   [[ -f "$stage/$f" ]] || { echo "bundle is missing $f — refusing to deploy" >&2; exit 1; }
 done
-log "deploying $sha"
+
+# Self-update: if the commit carries a different version of this script,
+# install it and hand over to it. Written to a temp file and renamed into
+# place, never overwritten in place — bash reads a running script lazily, so
+# editing it under itself would corrupt this run.
+if ! cmp -s "$stage/deploy/remote-deploy.sh" "$SELF"; then
+  if [[ -n "${REMOTE_DEPLOY_UPDATED:-}" ]]; then
+    echo "remote-deploy.sh still differs from the repo after updating — refusing to continue" >&2
+    exit 1
+  fi
+  bash -n "$stage/deploy/remote-deploy.sh" || { echo "the commit's remote-deploy.sh has a syntax error — not installing it" >&2; exit 1; }
+  log "updating remote-deploy.sh from the repo ($(sha256sum "$SELF" | cut -c1-12) -> $(sha256sum "$stage/deploy/remote-deploy.sh" | cut -c1-12))"
+  install -m 755 "$stage/deploy/remote-deploy.sh" "$SELF.new"
+  mv -f "$SELF.new" "$SELF"
+  trap - EXIT   # the new copy cleans up $stage
+  exec env REMOTE_DEPLOY_STAGE="$stage" REMOTE_DEPLOY_UPDATED=1 "$SELF"
+fi
+log "deploying $sha (remote-deploy.sh $(sha256sum "$SELF" | cut -c1-12), matches the repo)"
 
 # Mirror the repo. Server-only files (.env, service_account.json) live at
 # $APP_DIR's root, outside these directories, so --delete never touches them.

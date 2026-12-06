@@ -46,11 +46,18 @@ VM's `~/.ssh/authorized_keys` is
 
     command="/home/mabera/tally333/remote-deploy.sh",no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty ssh-ed25519 AAAA… tally333-github-deploy
 
-so the script on the server, not the copy in the repo, is what runs. **After
-changing `deploy/remote-deploy.sh`, reinstall it**:
+The script keeps itself in sync with the repo: each deploy compares the
+server's copy with `deploy/remote-deploy.sh` in the commit being deployed,
+and if they differ it installs the repo's version (after a `bash -n` syntax
+check) and re-runs it. The deploy log says which happened, and the workflow
+fails unless the server reports a match. Changes to the script therefore go
+live with the merge that contains them, like any other code.
+
+Only the **first install** (new VM, or the key was removed) is manual:
 
     scp deploy/remote-deploy.sh <vm>:tally333/remote-deploy.sh
     ssh <vm> chmod 755 tally333/remote-deploy.sh
+    # then add the command="…" line above to the VM's ~/.ssh/authorized_keys
 
 GitHub configuration (Settings → Secrets and variables → Actions):
 
