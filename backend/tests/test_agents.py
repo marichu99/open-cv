@@ -1,17 +1,19 @@
+from datetime import datetime, timezone
+
 from app.extensions import db
 from app.models import Agent
+from tests.conftest import CM_FIXTURE_PHONE, register_agent
 
 
-def _login_agent(client, phone="+254722000111"):
-    reg = client.post("/api/auth/agents/register", json={"full_name": "J. Nyaboke", "phone_number": phone})
-    otp = reg.get_json()["debug_otp"]
-    verify = client.post("/api/auth/agents/verify", json={"phone_number": phone, "code": otp})
-    return verify.get_json()["access_token"], verify.get_json()["agent"]["id"]
+def _login_agent(client, campaign_manager_id, phone="+254722000111"):
+    body = register_agent(client, campaign_manager_id, phone)
+    return body["access_token"], body["agent"]["id"]
 
 
 def _otp_login(client, app, *, full_name, phone_number, role, email):
     with app.app_context():
-        agent = Agent(full_name=full_name, phone_number=phone_number, role=role, email=email)
+        agent = Agent(full_name=full_name, phone_number=phone_number, role=role, email=email,
+                      activated_at=datetime.now(timezone.utc))  # privileged roles need admin activation
         db.session.add(agent)
         db.session.commit()
 
@@ -21,11 +23,13 @@ def _otp_login(client, app, *, full_name, phone_number, role, email):
     return verify.get_json()["access_token"]
 
 
-def _login_campaign_manager(client, app):
-    return _otp_login(
-        client, app, full_name="Campaign Manager", phone_number="+254700008888",
-        role="campaign_manager", email="campaign.manager.fixture@example.com",
-    )
+def _login_campaign_manager(client):
+    """Signs in as the conftest campaign_manager_id fixture — the same manager
+    _login_agent signs agents up under, so they appear in this manager's list."""
+    code = client.post("/api/auth/agents/otp/request", json={"phone_number": CM_FIXTURE_PHONE}).get_json()["debug_otp"]
+    return client.post(
+        "/api/auth/agents/verify", json={"phone_number": CM_FIXTURE_PHONE, "code": code}
+    ).get_json()["access_token"]
 
 
 def _login_coordinator(client, app):
@@ -40,8 +44,8 @@ def _auth_headers(token):
     return {"Authorization": f"Bearer {token}"}
 
 
-def test_agent_cannot_list_or_assign(client):
-    token, agent_id = _login_agent(client)
+def test_agent_cannot_list_or_assign(client, campaign_manager_id):
+    token, agent_id = _login_agent(client, campaign_manager_id)
 
     listing = client.get("/api/agents", headers=_auth_headers(token))
     assert listing.status_code == 403
@@ -54,10 +58,10 @@ def test_agent_cannot_list_or_assign(client):
     assert assign.status_code == 403
 
 
-def test_coordinator_can_no_longer_manage_agents(client, app):
+def test_coordinator_can_no_longer_manage_agents(client, app, campaign_manager_id):
     """Agent assignment moved exclusively to campaign_manager — coordinator
     keeps submission moderation only (see api/review.py)."""
-    _, agent_id = _login_agent(client)
+    _, agent_id = _login_agent(client, campaign_manager_id)
     coordinator_token = _login_coordinator(client, app)
 
     listing = client.get("/api/agents", headers=_auth_headers(coordinator_token))
@@ -71,9 +75,9 @@ def test_coordinator_can_no_longer_manage_agents(client, app):
     assert assign.status_code == 403
 
 
-def test_campaign_manager_lists_and_assigns_agent(client, app, geo):
-    _, agent_id = _login_agent(client)
-    manager_token = _login_campaign_manager(client, app)
+def test_campaign_manager_lists_and_assigns_agent(client, app, geo, campaign_manager_id):
+    _, agent_id = _login_agent(client, campaign_manager_id)
+    manager_token = _login_campaign_manager(client)
 
     listing = client.get("/api/agents", headers=_auth_headers(manager_token))
     assert listing.status_code == 200
@@ -120,9 +124,9 @@ def test_campaign_manager_lists_and_assigns_agent(client, app, geo):
     assert body["position_ids"] == []
 
 
-def test_assign_rejects_unknown_station(client, app):
-    _, agent_id = _login_agent(client)
-    manager_token = _login_campaign_manager(client, app)
+def test_assign_rejects_unknown_station(client, app, campaign_manager_id):
+    _, agent_id = _login_agent(client, campaign_manager_id)
+    manager_token = _login_campaign_manager(client)
 
     resp = client.patch(
         f"/api/agents/{agent_id}/assignment",
@@ -132,9 +136,9 @@ def test_assign_rejects_unknown_station(client, app):
     assert resp.status_code == 400
 
 
-def test_assign_rejects_unknown_position(client, app):
-    _, agent_id = _login_agent(client)
-    manager_token = _login_campaign_manager(client, app)
+def test_assign_rejects_unknown_position(client, app, campaign_manager_id):
+    _, agent_id = _login_agent(client, campaign_manager_id)
+    manager_token = _login_campaign_manager(client)
 
     resp = client.patch(
         f"/api/agents/{agent_id}/assignment",

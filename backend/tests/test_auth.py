@@ -1,7 +1,7 @@
-def test_agent_register_and_verify_flow(client):
+def test_agent_register_and_verify_flow(client, agent_signup):
     resp = client.post(
         "/api/auth/agents/register",
-        json={"full_name": "J. Nyaboke", "phone_number": "+254722000111"},
+        json=agent_signup(**{"full_name": "J. Nyaboke", "phone_number": "+254722000111"}),
     )
     assert resp.status_code == 201
     otp = resp.get_json()["debug_otp"]
@@ -27,16 +27,16 @@ def test_me_requires_token(client):
     assert resp.status_code == 401
 
 
-def test_agent_signup_ignores_self_assigned_station(client, geo):
+def test_agent_signup_ignores_self_assigned_station(client, geo, agent_signup):
     """Agents can't assign their own station at signup — a coordinator/admin
     does it afterwards via PATCH /api/agents/:id/assignment (test_agents.py)."""
     resp = client.post(
         "/api/auth/agents/register",
-        json={
+        json=agent_signup(**{
             "full_name": "A. Kemunto",
             "phone_number": "+254733000222",
             "assigned_station_id": geo["station_id"],
-        },
+        }),
     )
     assert resp.status_code == 201
     otp = resp.get_json()["debug_otp"]
@@ -50,7 +50,7 @@ def test_agent_signup_ignores_self_assigned_station(client, geo):
     assert verify.get_json()["agent"]["role"] == "agent"
 
 
-def test_signup_with_email_sends_via_smtp(client, monkeypatch):
+def test_signup_with_email_sends_via_smtp(client, monkeypatch, agent_signup):
     sent = {}
 
     def fake_send(to_email, code):
@@ -61,11 +61,11 @@ def test_signup_with_email_sends_via_smtp(client, monkeypatch):
 
     resp = client.post(
         "/api/auth/agents/register",
-        json={
+        json=agent_signup(**{
             "full_name": "E. Mail",
             "phone_number": "+254733000555",
             "email": "e.mail@example.com",
-        },
+        }),
     )
     assert resp.status_code == 201
     otp = resp.get_json()["debug_otp"]
@@ -78,24 +78,24 @@ def test_signup_with_email_sends_via_smtp(client, monkeypatch):
     assert verify.get_json()["agent"]["email"] == "e.mail@example.com"
 
 
-def test_signup_rejects_duplicate_email(client):
+def test_signup_rejects_duplicate_email(client, agent_signup):
     client.post(
         "/api/auth/agents/register",
-        json={"full_name": "First", "phone_number": "+254733000556", "email": "dupe@example.com"},
+        json=agent_signup(**{"full_name": "First", "phone_number": "+254733000556", "email": "dupe@example.com"}),
     )
     resp = client.post(
         "/api/auth/agents/register",
-        json={"full_name": "Second", "phone_number": "+254733000557", "email": "dupe@example.com"},
+        json=agent_signup(**{"full_name": "Second", "phone_number": "+254733000557", "email": "dupe@example.com"}),
     )
     assert resp.status_code == 400
 
 
-def test_returning_agent_otp_request_and_login(client, monkeypatch):
+def test_returning_agent_otp_request_and_login(client, monkeypatch, agent_signup):
     monkeypatch.setattr("app.services.otp._dispatch_email", lambda *a, **k: None)
 
     signup = client.post(
         "/api/auth/agents/register",
-        json={"full_name": "Returning Agent", "phone_number": "+254733000558", "email": "returning@example.com"},
+        json=agent_signup(**{"full_name": "Returning Agent", "phone_number": "+254733000558", "email": "returning@example.com"}),
     )
     otp = signup.get_json()["debug_otp"]
     client.post("/api/auth/agents/verify", json={"phone_number": "+254733000558", "code": otp})
@@ -117,12 +117,12 @@ def test_returning_agent_otp_request_and_login(client, monkeypatch):
     assert login.get_json()["agent"]["full_name"] == "Returning Agent"
 
 
-def test_agent_otp_request_requires_email_on_file(client):
+def test_agent_otp_request_requires_email_on_file(client, agent_signup):
     """An agent record with no email has no way to receive a code — the
     endpoint should say so clearly rather than silently doing nothing."""
     signup = client.post(
         "/api/auth/agents/register",
-        json={"full_name": "No Email", "phone_number": "+254733000559"},
+        json=agent_signup(**{"full_name": "No Email", "phone_number": "+254733000559"}),
     )
     otp = signup.get_json()["debug_otp"]
     client.post("/api/auth/agents/verify", json={"phone_number": "+254733000559", "code": otp})
@@ -131,15 +131,15 @@ def test_agent_otp_request_requires_email_on_file(client):
     assert resp.status_code == 400
 
 
-def test_campaign_manager_signup_requires_email(client):
+def test_campaign_manager_signup_requires_email(client, cm_signup):
     resp = client.post(
         "/api/auth/campaign_managers/register",
-        json={"full_name": "No Email", "phone_number": "+254733000699"},
+        json=cm_signup(**{"full_name": "No Email", "phone_number": "+254733000699"}),
     )
     assert resp.status_code == 400
 
 
-def test_campaign_manager_signup_otp_goes_to_own_email_and_fixed_inbox(client, monkeypatch):
+def test_campaign_manager_signup_otp_goes_to_own_email_and_fixed_inbox(client, monkeypatch, cm_signup):
     sent = []
 
     def fake_send(to_email, code):
@@ -149,7 +149,7 @@ def test_campaign_manager_signup_otp_goes_to_own_email_and_fixed_inbox(client, m
 
     resp = client.post(
         "/api/auth/campaign_managers/register",
-        json={"full_name": "New Manager", "phone_number": "+254733000700", "email": "new.manager@example.com"},
+        json=cm_signup(**{"full_name": "New Manager", "phone_number": "+254733000700", "email": "new.manager@example.com"}),
     )
     assert resp.status_code == 201
     otp = resp.get_json()["debug_otp"]
@@ -185,59 +185,59 @@ def test_campaign_manager_signup_otp_goes_to_own_email_and_fixed_inbox(client, m
     assert login.get_json()["agent"]["role"] == "campaign_manager"
 
 
-def test_cannot_become_campaign_manager_after_starting_agent_signup(client):
+def test_cannot_become_campaign_manager_after_starting_agent_signup(client, agent_signup, cm_signup):
     """A phone number commits to one role at signup — even before
     verification — so an abandoned agent signup can't be reclaimed as a
     campaign manager (or vice versa) with the same number."""
     agent_signup = client.post(
         "/api/auth/agents/register",
-        json={"full_name": "Abandoned Agent", "phone_number": "+254733000800"},
+        json=agent_signup(**{"full_name": "Abandoned Agent", "phone_number": "+254733000800"}),
     )
     assert agent_signup.status_code == 201  # unverified — never completes
 
     cm_attempt = client.post(
         "/api/auth/campaign_managers/register",
-        json={"full_name": "Takeover Attempt", "phone_number": "+254733000800", "email": "takeover@example.com"},
+        json=cm_signup(**{"full_name": "Takeover Attempt", "phone_number": "+254733000800", "email": "takeover@example.com"}),
     )
     assert cm_attempt.status_code == 409
 
 
-def test_cannot_become_agent_after_starting_campaign_manager_signup(client):
+def test_cannot_become_agent_after_starting_campaign_manager_signup(client, agent_signup, cm_signup):
     cm_signup = client.post(
         "/api/auth/campaign_managers/register",
-        json={"full_name": "Abandoned Manager", "phone_number": "+254733000801", "email": "abandoned.manager@example.com"},
+        json=cm_signup(**{"full_name": "Abandoned Manager", "phone_number": "+254733000801", "email": "abandoned.manager@example.com"}),
     )
     assert cm_signup.status_code == 201  # unverified — never completes
 
     agent_attempt = client.post(
         "/api/auth/agents/register",
-        json={"full_name": "Takeover Attempt", "phone_number": "+254733000801"},
+        json=agent_signup(**{"full_name": "Takeover Attempt", "phone_number": "+254733000801"}),
     )
     assert agent_attempt.status_code == 409
 
 
-def test_cannot_reregister_verified_phone(client):
+def test_cannot_reregister_verified_phone(client, agent_signup):
     first = client.post(
         "/api/auth/agents/register",
-        json={"full_name": "First", "phone_number": "+254733000444"},
+        json=agent_signup(**{"full_name": "First", "phone_number": "+254733000444"}),
     )
     otp = first.get_json()["debug_otp"]
     client.post("/api/auth/agents/verify", json={"phone_number": "+254733000444", "code": otp})
 
     again = client.post(
         "/api/auth/agents/register",
-        json={"full_name": "Takeover", "phone_number": "+254733000444"},
+        json=agent_signup(**{"full_name": "Takeover", "phone_number": "+254733000444"}),
     )
     assert again.status_code == 409
 
 
-def test_phone_number_normalized_across_formats(client):
+def test_phone_number_normalized_across_formats(client, agent_signup):
     """A number registered as +2547XXXXXXXX must still resolve when typed
     back in local (07XXXXXXXX) or bare (7XXXXXXXX) format — these all mean
     the same phone number, they just look different as raw strings."""
     reg = client.post(
         "/api/auth/agents/register",
-        json={"full_name": "Format Test", "phone_number": "+254733000900", "email": "format.test@example.com"},
+        json=agent_signup(**{"full_name": "Format Test", "phone_number": "+254733000900", "email": "format.test@example.com"}),
     )
     assert reg.status_code == 201
     otp = reg.get_json()["debug_otp"]
@@ -252,10 +252,10 @@ def test_phone_number_normalized_across_formats(client):
 # --- an admin activates it (see app/models/agent.py, api/agents.py).
 
 
-def _register_campaign_manager(client, phone="+254733000800", email="cm@example.com"):
+def _register_campaign_manager(client, cm_signup, phone="+254733000800", email="cm@example.com"):
     resp = client.post(
         "/api/auth/campaign_managers/register",
-        json={"full_name": "Self Signup", "phone_number": phone, "email": email},
+        json=cm_signup(**{"full_name": "Self Signup", "phone_number": phone, "email": email}),
     )
     assert resp.status_code == 201
     otp = resp.get_json()["debug_otp"]
@@ -291,10 +291,10 @@ def _login(client, phone):
     ).get_json()["access_token"]
 
 
-def test_self_registered_campaign_manager_gets_an_inert_pending_token(client):
+def test_self_registered_campaign_manager_gets_an_inert_pending_token(client, cm_signup):
     """The whole point of the gate: signing up must not hand an anonymous
     caller the ability to reassign agents or dump every agent's PII."""
-    body = _register_campaign_manager(client)
+    body = _register_campaign_manager(client, cm_signup)
 
     assert body["agent"]["role"] == "campaign_manager"       # what it is
     assert body["agent"]["effective_role"] == "pending"      # what it can do
@@ -306,8 +306,8 @@ def test_self_registered_campaign_manager_gets_an_inert_pending_token(client):
     assert client.post("/api/candidates", json={}, headers=headers).status_code == 403
 
 
-def test_admin_activation_promotes_the_account_on_next_login(client, app):
-    body = _register_campaign_manager(client)
+def test_admin_activation_promotes_the_account_on_next_login(client, app, cm_signup):
+    body = _register_campaign_manager(client, cm_signup)
     cm_id = body["agent"]["id"]
     _make_admin(app)
     admin_headers = {"Authorization": f"Bearer {_login(client, '+254700000001')}"}
@@ -324,19 +324,19 @@ def test_admin_activation_promotes_the_account_on_next_login(client, app):
     assert client.get("/api/agents", headers={"Authorization": f"Bearer {_login(client, '+254733000800')}"}).status_code == 200
 
 
-def test_a_pending_campaign_manager_cannot_activate_themselves(client):
+def test_a_pending_campaign_manager_cannot_activate_themselves(client, cm_signup):
     """Otherwise the gate is just self-service with extra steps."""
-    body = _register_campaign_manager(client)
+    body = _register_campaign_manager(client, cm_signup)
     headers = {"Authorization": f"Bearer {body['access_token']}"}
     resp = client.patch(f"/api/agents/{body['agent']['id']}/activation", json={"activated": True}, headers=headers)
     assert resp.status_code == 403
 
 
-def test_an_activated_campaign_manager_cannot_activate_another(client, app):
+def test_an_activated_campaign_manager_cannot_activate_another(client, app, cm_signup):
     """Activation is admin-only; a campaign manager promoting peers would
     re-open the same escalation path."""
-    first = _register_campaign_manager(client)
-    second = _register_campaign_manager(client, phone="+254733000801", email="cm2@example.com")
+    first = _register_campaign_manager(client, cm_signup)
+    second = _register_campaign_manager(client, cm_signup, phone="+254733000801", email="cm2@example.com")
 
     _make_admin(app)
     client.patch(
@@ -364,12 +364,12 @@ def test_pre_existing_accounts_keep_their_role(client, app):
     assert client.get("/api/agents", headers={"Authorization": f"Bearer {token}"}).status_code == 200
 
 
-def test_agents_are_not_subject_to_the_activation_gate(client):
+def test_agents_are_not_subject_to_the_activation_gate(client, agent_signup):
     """Field agents are gated by station/position assignment instead — gating
     them twice would stall onboarding on election morning."""
     resp = client.post(
         "/api/auth/agents/register",
-        json={"full_name": "Field Agent", "phone_number": "+254722000999"},
+        json=agent_signup(**{"full_name": "Field Agent", "phone_number": "+254722000999"}),
     )
     otp = resp.get_json()["debug_otp"]
     body = client.post(
@@ -379,7 +379,7 @@ def test_agents_are_not_subject_to_the_activation_gate(client):
     assert body["agent"]["awaiting_activation"] is False
 
 
-def test_otp_code_is_not_logged_when_debug_is_off(client, app, caplog):
+def test_otp_code_is_not_logged_when_debug_is_off(client, app, caplog, agent_signup):
     """Regression for the cheapest full-compromise path in the system: the
     code used to be written to INFO unconditionally, and app/__init__.py's
     basicConfig(level=INFO) sends INFO to Cloud Logging with DEBUG off — so
@@ -390,7 +390,7 @@ def test_otp_code_is_not_logged_when_debug_is_off(client, app, caplog):
     with caplog.at_level(logging.INFO, logger="tally333.otp"):
         client.post(
             "/api/auth/agents/register",
-            json={"full_name": "Quiet Log", "phone_number": "+254722000888"},
+            json=agent_signup(**{"full_name": "Quiet Log", "phone_number": "+254722000888"}),
         )
 
     messages = [r.getMessage() for r in caplog.records]

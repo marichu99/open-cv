@@ -85,3 +85,80 @@ def fake_pdf_bytes():
     buf = doc.tobytes()
     doc.close()
     return io.BytesIO(buf)
+
+
+# ─── Signup helpers ──────────────────────────────────────────────────────────
+# Self-registration now requires privacy-policy consent on every route, and
+# each role signs up *under* someone: an agent under a campaign manager, a
+# campaign manager under an aspirant (see api/auth.py). These fill in those
+# required fields so a test only spells out what it's actually about.
+
+
+def _make_account(role, phone_number, email, full_name, **extra):
+    from datetime import datetime, timezone
+
+    from app.models import Agent
+
+    account = Agent(full_name=full_name, phone_number=phone_number, role=role, email=email, **extra)
+    account.activated_at = datetime.now(timezone.utc)
+    db.session.add(account)
+    db.session.commit()
+    return account
+
+
+ASPIRANT_FIXTURE_PHONE = "+254700005555"
+CM_FIXTURE_PHONE = "+254700006666"
+
+
+def fixture_aspirant_id() -> str:
+    """Get-or-create, so helpers outside pytest fixtures can share one."""
+    from app.models import Agent
+
+    found = Agent.query.filter_by(phone_number=ASPIRANT_FIXTURE_PHONE).first()
+    return str((found or _make_account(
+        "aspirant", ASPIRANT_FIXTURE_PHONE, "aspirant.fixture@example.com", "Fixture Aspirant")).id)
+
+
+def fixture_campaign_manager_id() -> str:
+    from app.models import Agent
+
+    found = Agent.query.filter_by(phone_number=CM_FIXTURE_PHONE).first()
+    return str((found or _make_account(
+        "campaign_manager", CM_FIXTURE_PHONE, "cm.fixture@example.com", "Fixture Manager",
+        aspirant_id=fixture_aspirant_id())).id)
+
+
+@pytest.fixture()
+def aspirant_id(app):
+    return fixture_aspirant_id()
+
+
+@pytest.fixture()
+def campaign_manager_id(app, aspirant_id):
+    return fixture_campaign_manager_id()
+
+
+@pytest.fixture()
+def agent_signup(campaign_manager_id):
+    """agent_signup(full_name=..., phone_number=...) -> a complete
+    /api/auth/agents/register body, signed up under the fixture campaign manager."""
+    return lambda **fields: {"consent": True, "campaign_manager_id": campaign_manager_id, **fields}
+
+
+@pytest.fixture()
+def cm_signup(aspirant_id):
+    """Same, for /api/auth/campaign_managers/register under the fixture aspirant."""
+    return lambda **fields: {"consent": True, "aspirant_id": aspirant_id, **fields}
+
+
+def register_agent(client, campaign_manager_id, phone, full_name="J. Nyaboke", **fields):
+    """Signs an agent up and verifies them; returns the verify response body."""
+    reg = client.post("/api/auth/agents/register", json={
+        "full_name": full_name, "phone_number": phone, "consent": True,
+        "campaign_manager_id": campaign_manager_id, **fields,
+    })
+    assert reg.status_code == 201, reg.get_json()
+    otp = reg.get_json()["debug_otp"]
+    verify = client.post("/api/auth/agents/verify", json={"phone_number": phone, "code": otp})
+    assert verify.status_code == 200, verify.get_json()
+    return verify.get_json()
