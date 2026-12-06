@@ -2,19 +2,30 @@
 
 Agents (and bulk-ingest jobs pulling scanned forms straight from the IEBC
 portal) sometimes have a Form 34A as a PDF rather than a phone photo.
-Rendering the first page to a PNG here lets it enter the exact same
+Rendering the first page to an image here lets it enter the exact same
 storage/extraction path as a photo upload — nothing downstream needs to
-know the submission originated as a PDF. 150 DPI matches pdf_to_images.py
-at the repo root, so production uploads and training-data prep produce the
-same kind of image the CV model will eventually be trained/run on.
+know the submission originated as a PDF.
+
+The page is rendered straight to MAX_STORED_DIMENSION on its long edge and
+saved as JPEG. A fixed 150 DPI used to turn large scanned pages into
+~3500x4900 PNGs of ~4 MB: about 2 s to render, then stored, re-downloaded
+and shrunk again before Claude (which reads at most 1568 px) ever saw it.
+2000 px still leaves the stored copy comfortably legible for reviewers.
 """
 
 import io
 
 import fitz  # PyMuPDF
+from PIL import Image
 from werkzeug.datastructures import FileStorage
 
-PDF_DPI = 150
+#: Longest edge of the stored image, shared with the browser-side photo
+#: shrink (frontend/src/lib/image.ts). Deliberately above Claude's 1568 px
+#: input cap so the stored copy stays sharper than what the model reads.
+MAX_STORED_DIMENSION = 2000
+#: Never render a small page above this, so it isn't upscaled into a blur.
+MAX_PDF_DPI = 200
+JPEG_QUALITY = 85
 
 
 def is_pdf(file_storage: FileStorage) -> bool:
@@ -25,7 +36,7 @@ def is_pdf(file_storage: FileStorage) -> bool:
 
 
 def pdf_first_page_to_image(file_storage: FileStorage) -> FileStorage:
-    """Renders the first page of a PDF upload to a PNG, returned as a
+    """Renders the first page of a PDF upload to a JPEG, returned as a
     FileStorage so it can be handed to LocalStorage.save() / the extraction
     service exactly like a photo upload. Multi-page PDFs only use page 1 —
     Form 34A is a single results page per polling station."""
@@ -40,14 +51,16 @@ def pdf_first_page_to_image(file_storage: FileStorage) -> FileStorage:
     try:
         if doc.page_count == 0:
             raise ValueError("PDF has no pages")
-        pix = doc[0].get_pixmap(dpi=PDF_DPI)
-        png_bytes = pix.tobytes("png")
+        page = doc[0]
+        longest_pt = max(page.rect.width, page.rect.height) or 1  # PDF points, 72 per inch
+        zoom = min(MAX_STORED_DIMENSION / longest_pt, MAX_PDF_DPI / 72)
+        pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False, colorspace=fitz.csRGB)
+        img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
     finally:
         doc.close()
 
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=JPEG_QUALITY, optimize=True)
+    buf.seek(0)
     base_name = (file_storage.filename or "form").rsplit(".", 1)[0]
-    return FileStorage(
-        stream=io.BytesIO(png_bytes),
-        filename=f"{base_name}.png",
-        content_type="image/png",
-    )
+    return FileStorage(stream=buf, filename=f"{base_name}.jpg", content_type="image/jpeg")

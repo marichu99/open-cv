@@ -9,6 +9,7 @@ import { Label } from "@/components/ui/label";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { OtpInput } from "@/components/ui/otp-input";
+import { ResendCode } from "@/components/ResendCode";
 import { isValidPhone, sanitizePhoneInput } from "@/lib/utils";
 
 const FIELD_WRAP = "flex items-center gap-2 rounded-md border border-input bg-card px-3 focus-within:ring-2 focus-within:ring-ring";
@@ -125,6 +126,7 @@ export function LoginPage() {
               <Button type="button" variant="outline" onClick={() => setStep("request")} disabled={submitting}>
                 Back
               </Button>
+              <ResendCode phoneNumber={phoneNumber} disabled={submitting} onSent={(otp) => setCode(otp ?? "")} />
             </form>
           )}
         </CardContent>

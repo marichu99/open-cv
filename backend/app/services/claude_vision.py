@@ -12,11 +12,13 @@ via tool_choice.
 import base64
 import io
 import logging
+import os
 
 import anthropic
 from PIL import Image
 
 from app.models.candidate import POSITION_LABELS, POSITION_NAMES
+from app.services import pipeline_log
 from app.services.cv_pipeline import DetectedLocation, ExtractionResult, ExtractionService, FieldExtraction
 from app.utils.errors import ApiError
 
@@ -134,7 +136,10 @@ _TOOL = {
 def _prepare_image(image_path: str) -> tuple[str, str]:
     """Returns (base64_data, media_type), downscaled to MAX_DIMENSION and
     re-encoded as JPEG — the copy sent to the API, never the stored original."""
+    run = pipeline_log.current()
     with Image.open(image_path) as img:
+        run.add(orig_w=img.width, orig_h=img.height, orig_format=img.format, orig_mode=img.mode,
+                orig_kb=round(os.path.getsize(image_path) / 1024))
         if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
             # Flatten onto white rather than letting a straight RGB convert
             # composite transparency onto black — that would degrade a
@@ -149,10 +154,11 @@ def _prepare_image(image_path: str) -> tuple[str, str]:
             img.thumbnail((MAX_DIMENSION, MAX_DIMENSION), Image.LANCZOS)
         buf = io.BytesIO()
         img.save(buf, format="JPEG", quality=JPEG_QUALITY)
+        run.add(sent_w=img.width, sent_h=img.height, sent_kb=round(buf.tell() / 1024))
     return base64.standard_b64encode(buf.getvalue()).decode("utf-8"), "image/jpeg"
 
 
-def _log_usage(usage) -> None:
+def _log_usage(usage) -> float:
     """One greppable key=value INFO line per call — plain `logging.basicConfig`
     has no structured/JSON pipeline here, so this is written to be picked up
     by a Cloud Logging log-based metric via regex extraction (see
@@ -170,6 +176,7 @@ def _log_usage(usage) -> None:
         "cache_creation_input_tokens=%d cache_read_input_tokens=%d cost_usd=%.6f",
         MODEL, usage.input_tokens, usage.output_tokens, cache_write, cache_read, cost_usd,
     )
+    return cost_usd
 
 
 class ClaudeExtractionService(ExtractionService):
@@ -177,55 +184,60 @@ class ClaudeExtractionService(ExtractionService):
         self.client = anthropic.Anthropic()
 
     def extract(self, image_path: str, position, declared_form_type: str) -> ExtractionResult:
-        image_b64, media_type = _prepare_image(image_path)
+        run = pipeline_log.current()
+        with run.step("prepare_image"):
+            image_b64, media_type = _prepare_image(image_path)
 
         position_label = POSITION_LABELS.get(position.name, position.name)
 
         try:
-            response = self.client.messages.create(
-                model=MODEL,
-                max_tokens=2048,
-                output_config={"effort": "low"},
-                system=[{
-                    "type": "text",
-                    "text": (
-                        "You are transcribing a Kenyan IEBC election results form, photographed "
-                        "or scanned by a field agent, who was expecting to submit a Form "
-                        f"{declared_form_type} for the {position_label} race — but confirm that "
-                        "from the form itself rather than assuming it: field agents occasionally "
-                        "pick the wrong race from the upload menu, especially when assigned to "
-                        "submit for more than one. Identify elective_position from the form's own "
-                        "title/header (e.g. 'PRESIDENTIAL ELECTION' vs 'MEMBER OF THE COUNTY "
-                        "ASSEMBLY (MCA) ELECTION') independent of what you were told to expect — "
-                        "if the form is for a different race than declared, report that race in "
-                        "elective_position and still transcribe the candidates/votes actually "
-                        "printed on it (never relabel or force-fit them into the expected race). "
-                        "First read the header section (County, "
-                        "Constituency, Ward, Name of Polling Station) exactly as printed — this "
-                        "is used to confirm the agent photographed the right form, so read it "
-                        "verbatim rather than normalizing it. A polling station can be split into "
-                        "multiple independent streams, each with its own form — if the station name "
-                        "or header includes an indicator like 'Stream 3 of 4' or '3 of 4', report "
-                        "stream_number and stream_count separately (do not strip it from "
-                        "polling_station either — report both). Then read every candidate row in "
-                        "the results table exactly as printed/handwritten, along with the total "
-                        "valid votes cast and rejected ballots. Call record_form_results with "
-                        "what you read. If any figure is genuinely illegible, set legible=false "
-                        "and explain why in warnings rather than guessing a number."
-                    ),
-                    "cache_control": {"type": "ephemeral"},
-                }],
-                tools=[_TOOL],
-                tool_choice={"type": "tool", "name": "record_form_results"},
-                messages=[{
-                    "role": "user",
-                    "content": [
-                        {"type": "image", "source": {"type": "base64", "media_type": media_type, "data": image_b64}},
-                        {"type": "text", "text": f"Extract the results from this {position_label} form."},
-                    ],
-                }],
-            )
+            with run.step("claude_api"):
+                response = self.client.messages.create(
+                    model=MODEL,
+                    max_tokens=2048,
+                    output_config={"effort": "low"},
+                    system=[{
+                        "type": "text",
+                        "text": (
+                            "You are transcribing a Kenyan IEBC election results form, photographed "
+                            "or scanned by a field agent, who was expecting to submit a Form "
+                            f"{declared_form_type} for the {position_label} race — but confirm that "
+                            "from the form itself rather than assuming it: field agents occasionally "
+                            "pick the wrong race from the upload menu, especially when assigned to "
+                            "submit for more than one. Identify elective_position from the form's own "
+                            "title/header (e.g. 'PRESIDENTIAL ELECTION' vs 'MEMBER OF THE COUNTY "
+                            "ASSEMBLY (MCA) ELECTION') independent of what you were told to expect — "
+                            "if the form is for a different race than declared, report that race in "
+                            "elective_position and still transcribe the candidates/votes actually "
+                            "printed on it (never relabel or force-fit them into the expected race). "
+                            "First read the header section (County, "
+                            "Constituency, Ward, Name of Polling Station) exactly as printed — this "
+                            "is used to confirm the agent photographed the right form, so read it "
+                            "verbatim rather than normalizing it. A polling station can be split into "
+                            "multiple independent streams, each with its own form — if the station name "
+                            "or header includes an indicator like 'Stream 3 of 4' or '3 of 4', report "
+                            "stream_number and stream_count separately (do not strip it from "
+                            "polling_station either — report both). Then read every candidate row in "
+                            "the results table exactly as printed/handwritten, along with the total "
+                            "valid votes cast and rejected ballots. Call record_form_results with "
+                            "what you read. If any figure is genuinely illegible, set legible=false "
+                            "and explain why in warnings rather than guessing a number."
+                        ),
+                        "cache_control": {"type": "ephemeral"},
+                    }],
+                    tools=[_TOOL],
+                    tool_choice={"type": "tool", "name": "record_form_results"},
+                    messages=[{
+                        "role": "user",
+                        "content": [
+                            {"type": "image", "source": {"type": "base64", "media_type": media_type, "data": image_b64}},
+                            {"type": "text", "text": f"Extract the results from this {position_label} form."},
+                        ],
+                    }],
+                )
         except anthropic.APIError as exc:
+            run.add(api_error=type(exc).__name__, api_status=getattr(exc, "status_code", None),
+                    request_id=getattr(exc, "request_id", None))
             logger.error("Claude Vision extraction failed: %s", exc)
             raise ApiError(
                 "Form extraction is temporarily unavailable — please try again in a few minutes. "
@@ -233,12 +245,18 @@ class ClaudeExtractionService(ExtractionService):
                 status_code=503,
             ) from exc
 
-        _log_usage(response.usage)
+        usage = response.usage
+        run.add(model=MODEL, stop_reason=response.stop_reason, request_id=getattr(response, "_request_id", None),
+                input_tokens=usage.input_tokens, output_tokens=usage.output_tokens,
+                cache_read_tokens=usage.cache_read_input_tokens or 0,
+                cache_write_tokens=usage.cache_creation_input_tokens or 0,
+                cost_usd=_log_usage(usage))
 
         tool_use = next(b for b in response.content if b.type == "tool_use")
         data = tool_use.input
 
         legible = data["legible"]
+        run.add(legible=legible, detected_position=data.get("elective_position"))
         confidence = 0.95 if legible else 0.6
         warnings = list(data.get("warnings") or [])
         if not legible:

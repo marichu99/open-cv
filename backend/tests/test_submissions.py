@@ -389,7 +389,7 @@ def test_pdf_upload_is_converted_to_image(client, app, geo):
 
     image = client.get(f"/api/submissions/{submission['id']}/image", headers=_auth_headers(token))
     assert image.status_code == 200
-    assert image.data[:8] == b"\x89PNG\r\n\x1a\n"  # stored as PNG, not the original PDF bytes
+    assert image.data[:3] == b"\xff\xd8\xff"  # stored as JPEG, not the original PDF bytes
 
 
 def test_public_image_available_once_a_submission_is_tallied(client, app, geo, monkeypatch):

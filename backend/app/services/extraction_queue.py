@@ -10,11 +10,14 @@ from flask import current_app
 from app.services.extraction import process_extraction
 
 
-def enqueue_extraction(submission_id: str) -> None:
+def enqueue_extraction(submission_id: str, local_path: str | None = None) -> None:
+    """`local_path`: the upload's file still on this machine, if any. Only
+    used when running inline — a queued task runs elsewhere and always reads
+    from storage."""
     queue = current_app.config["CLOUD_TASKS_QUEUE"]
     worker_url = current_app.config["EXTRACTION_WORKER_URL"]
     if not queue or not worker_url:
-        process_extraction(submission_id)
+        process_extraction(submission_id, local_path=local_path)
         return
 
     from google.cloud import tasks_v2  # lazy import — only needed when the queue is actually configured
