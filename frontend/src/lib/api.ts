@@ -26,6 +26,14 @@ api.interceptors.response.use(
   (res) => res,
   (err) => {
     const message = err?.response?.data?.error || err.message || "Request failed";
+    // The server revoked this session (suspension, or "sign out
+    // everywhere" — see backend app/__init__.py's token_revoked). The
+    // token will never work again, so drop it and go to sign-in instead of
+    // leaving every request failing.
+    if (err?.response?.status === 401 && String(message).startsWith("Your session was ended")) {
+      setToken(null);
+      if (window.location.pathname !== "/login") window.location.assign("/login");
+    }
     return Promise.reject(new Error(message));
   }
 );

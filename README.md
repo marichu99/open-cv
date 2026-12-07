@@ -128,6 +128,33 @@ Agent (React)  →  Flask API  →  Claude Vision extraction (app/services/claud
   genuinely blank; a race only appears once a real submission has been
   extracted for it.
 
+## Campaign visibility and maps
+
+- **Results map** (public dashboard): the "Stations reported" card is a
+  drill-down map. County → constituency → ward → polling station, each
+  region filled with its front-runner's colour and hatched where nothing has
+  reported. Hover shows the details; clicking drills in
+  (`GET /api/tally/map`).
+- **Coverage map** (aspirant and campaign manager pages): forms counted,
+  staffing or check-ins by region. At station level it lists the agents,
+  their phone numbers, when they were last seen and whether they've checked
+  in (`GET /api/coverage/regions`). See `app/services/coverage_service.py`
+  for what "counted", "staffed" and "unstaffed" mean.
+- **Campaign manager scorecard** (`GET /api/coverage/campaign-managers`),
+  **coverage for each race and stream** on every agent row, **assignment
+  history**, **sign out everywhere** (`token_version` revocation, which also
+  applies on suspension), agent **check-ins / practice uploads**
+  (`/api/field/*`) and in-app **notifications** (`/api/notifications`, pushed
+  to each user's private Socket.IO room).
+- Optional election-day timing turns on the time-based alerts: set
+  `POLLS_OPEN_AT`, `POLLS_CLOSE_AT` and `REPORTING_GRACE_HOURS` (see
+  `backend/.env.example`).
+- Boundaries live in `frontend/public/geo/`, built from geoBoundaries by
+  `frontend/scripts/build_geo.py` and keyed by the exact region names in
+  `backend/seed_data/kenya_geography.json`. Re-run the script if either
+  changes. 1,432 of 1,450 wards have a shape; the rest still appear in the
+  lists beside the map.
+
 ## Extraction: Claude Vision
 
 `backend/app/services/cv_pipeline.py` defines the `ExtractionService`

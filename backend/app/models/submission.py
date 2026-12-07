@@ -30,6 +30,7 @@ class FormSubmission(db.Model):
     __tablename__ = "form_submission"
     __table_args__ = (
         UniqueConstraint("station_id", "form_type", "image_sha256"),
+        db.Index("ix_form_submission_station_position", "station_id", "position_id"),
         CheckConstraint(
             f"(total_votes_cast IS NULL OR "
             f"(total_votes_cast >= 0 AND total_votes_cast <= {MAX_VOTES_PER_FIELD})) AND "

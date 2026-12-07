@@ -8,7 +8,6 @@ import {
   useVotesByGroup,
 } from "@/lib/hooks";
 import { Card, CardHeader, CardTitle, CardDescription, CardContent } from "@/components/ui/card";
-import { Progress } from "@/components/ui/progress";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -16,7 +15,8 @@ import { CandidateBars } from "@/components/dashboard/CandidateBars";
 import { TimeSeriesChart } from "@/components/dashboard/TimeSeriesChart";
 import { StationBreakdown } from "@/components/dashboard/StationBreakdown";
 import { RegionalBreakdown } from "@/components/dashboard/RegionalBreakdown";
-import { formatPct, positionLabel, cn } from "@/lib/utils";
+import { ResultsMapCard } from "@/components/maps/ResultsMapCard";
+import { positionLabel, cn } from "@/lib/utils";
 import type { TimeseriesGranularity, GroupingLevel } from "@/types";
 
 const GRANULARITY_OPTIONS: { value: TimeseriesGranularity | "auto"; label: string }[] = [
@@ -62,7 +62,6 @@ export function DashboardPage() {
   const { data: byStation } = useVotesByStation(groupLevel === "station" ? positionId : null, scopeId, scopeRequired);
   const { data: byGroup } = useVotesByGroup(groupLevel === "station" ? null : positionId, scopeId, scopeRequired, groupLevel);
 
-  const pct = summary.stations_total ? (summary.stations_reported / summary.stations_total) * 100 : 0;
   const hasAnyVotes = summary.candidates.some((c) => c.votes > 0);
 
   return (
@@ -127,17 +126,7 @@ export function DashboardPage() {
         </Card>
       ) : (
         <>
-          <Card>
-            <CardContent className="pt-5">
-              <div className="mb-2 flex items-center justify-between text-sm">
-                <span className="text-muted-foreground">Stations reported</span>
-                <span className="font-mono tabular-nums">
-                  {summary.stations_reported} / {summary.stations_total} ({formatPct(pct)})
-                </span>
-              </div>
-              <Progress value={pct} />
-            </CardContent>
-          </Card>
+          <ResultsMapCard key={`${position.id}:${scopeId ?? ""}`} position={position} scopeId={scopeId} summary={summary} />
 
           {!hasAnyVotes ? (
             <Card>

@@ -3,7 +3,11 @@ import { LayoutDashboard, Camera, Users, ShieldCheck, Flag } from "lucide-react"
 import { useAuth } from "@/lib/auth-context";
 import { Button } from "@/components/ui/button";
 import { SidebarShell, type SidebarNavItem } from "@/components/layout/Sidebar";
+import { NotificationBell } from "@/components/layout/NotificationBell";
 import type { Role } from "@/types";
+
+/** Roles that receive campaign alerts (see backend services/notifications.py). */
+const NOTIFIED_ROLES: string[] = ["aspirant", "campaign_manager", "admin"];
 
 const SIDEBAR_NAV: (SidebarNavItem & { roles: Role[] | null })[] = [
   { to: "/dashboard", label: "Dashboard", icon: LayoutDashboard, roles: null, end: true },
@@ -29,7 +33,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         role={agent.awaiting_activation ? `${agent.role} · pending approval` : agent.role}
         onLogout={logout}
       >
-        <div className="mx-auto max-w-6xl">{children}</div>
+        <div className="mx-auto max-w-6xl">
+          {NOTIFIED_ROLES.includes(agent.effective_role) && (
+            <div className="mb-2 flex justify-end">
+              <NotificationBell />
+            </div>
+          )}
+          {children}
+        </div>
       </SidebarShell>
     );
   }

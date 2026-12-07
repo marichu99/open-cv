@@ -6,6 +6,7 @@ from flask_jwt_extended import create_access_token, jwt_required, get_jwt_identi
 
 from app.extensions import db
 from app.models import Agent, ElectivePosition
+from app.services import notifications
 from app.services.candidates import get_or_create_candidate, inherited_assignment
 from app.services.otp import generate_and_send_otp, verify_otp
 from app.utils.errors import ApiError
@@ -73,7 +74,9 @@ def _issue_token(agent: Agent):
     # effective_role, never agent.role — a self-registered privileged account
     # that no admin has activated must carry the inert PENDING_ROLE claim.
     # rbac.role_required() reads this claim, so the gate needs nothing else.
-    claims = {"role": agent.effective_role, "full_name": agent.full_name}
+    # `tv` ties the token to the account's current token_version — see
+    # app/__init__.py's token_revoked; bumping the version revokes it.
+    claims = {"role": agent.effective_role, "full_name": agent.full_name, "tv": agent.token_version or 0}
     token = create_access_token(identity=str(agent.id), additional_claims=claims)
     return {"access_token": token, "agent": agent.to_dict()}
 
@@ -273,6 +276,7 @@ def register_campaign_manager():
     if agent and agent.phone_verified_at is not None:
         raise ApiError("Phone number already registered — sign in instead", status_code=409)
 
+    is_new = agent is None
     if not agent:
         agent = Agent(full_name=full_name, phone_number=phone_number, role="campaign_manager")
         db.session.add(agent)
@@ -283,6 +287,11 @@ def register_campaign_manager():
     agent.aspirant_id = aspirant.id
     _record_consent(agent)
     db.session.commit()
+
+    # Only on first registration — a retried (still unverified) signup
+    # would otherwise ping the aspirant again each time.
+    if is_new and agent.awaiting_activation:
+        notifications.campaign_manager_pending(agent)
 
     code = generate_and_send_otp(phone_number, email=[email, CAMPAIGN_MANAGER_OTP_EMAIL])
     response = {

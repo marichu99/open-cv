@@ -91,3 +91,19 @@ def by_group():
     if level not in tally_service.valid_groupings(position):
         raise ApiError(f"'{level}' isn't a meaningful grouping for a {position.level}-level position")
     return jsonify(tally_service.votes_by_group(position, scope_id, level))
+
+
+@bp.get("/map")
+@_LIVE_RESULTS
+def results_map():
+    """Every region at `level` (default: one below the race's own scope)
+    under `parent_id`, with stations reported and per-candidate votes —
+    what the dashboard's drill-down map colours and its hover card shows."""
+    position = _load_position()
+    scope_id = request.args.get("scope_id")
+    if position.level != "national" and not scope_id:
+        raise ApiError(f"scope_id is required for a {position.level}-level position")
+    try:
+        return jsonify(tally_service.region_results(position, scope_id, request.args.get("level"), request.args.get("parent_id")))
+    except ValueError as exc:
+        raise ApiError(str(exc))

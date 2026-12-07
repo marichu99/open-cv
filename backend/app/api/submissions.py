@@ -8,6 +8,7 @@ from flask import Blueprint, request, jsonify, current_app, send_file, Response
 from flask_jwt_extended import jwt_required, get_jwt_identity, get_jwt
 
 from app.extensions import db, socketio
+from app.services import notifications
 from app.models import Agent, PollingStation, FormSubmission, VoteRecord, VerificationLog
 from app.models.submission import FORM_LEVEL_LETTERS, TALLIED_STATUSES
 from app.services.storage import LocalStorage, GCSStorage
@@ -331,6 +332,8 @@ def finalize(submission_id):
 
     if submission.status in TALLIED_STATUSES:
         socketio.emit("tally_updated", {"submission_id": str(submission.id)})
+    if submission.warnings:
+        notifications.submission_flagged(submission)
 
     return jsonify(submission.to_dict())
 

@@ -4,17 +4,17 @@ from flask import Blueprint, jsonify, request
 from flask_jwt_extended import get_jwt, get_jwt_identity
 
 from app.extensions import db
-from app.models import Agent, ElectivePosition, PollingStation, Ward, Constituency, County, FormSubmission
+from app.models import Agent, AssignmentLog, ElectivePosition, PollingStation, Ward, Constituency, County
 from app.models.agent import PRIVILEGED_ROLES
-from app.models.submission import TALLIED_STATUSES
 from app.services.candidates import inherited_assignment
+from app.services.coverage_service import agent_coverage
 from app.utils.errors import ApiError
 from app.utils.rbac import role_required
 
 bp = Blueprint("agents", __name__, url_prefix="/api/agents")
 
 
-def _serialize(agent: Agent, with_coverage: bool = False):
+def _serialize(agent: Agent, coverage: dict | None = None):
     data = agent.to_dict()
     data["assigned_station_name"] = None
     data["ward_name"] = None
@@ -27,6 +27,7 @@ def _serialize(agent: Agent, with_coverage: bool = False):
             constituency = db.session.get(Constituency, ward.constituency_id) if ward else None
             county = db.session.get(County, constituency.county_id) if constituency else None
             data["assigned_station_name"] = station.name
+            data["stream_count"] = station.stream_count
             data["ward_name"] = ward.name if ward else None
             data["constituency_name"] = constituency.name if constituency else None
             data["county_name"] = county.name if county else None
@@ -38,16 +39,46 @@ def _serialize(agent: Agent, with_coverage: bool = False):
     # dialog default (and the backend below enforce) to the aspirant's own
     # race instead of a blank slate across all 47 counties.
     data["inherited_assignment"] = inherited_assignment(agent) if agent.role == "agent" else None
-    if with_coverage:
-        latest = (
-            FormSubmission.query.filter_by(agent_id=agent.id)
-            .order_by(FormSubmission.uploaded_at.desc())
-            .first()
-        )
-        data["latest_submission_status"] = latest.status if latest else None
-        data["latest_submission_at"] = latest.uploaded_at.isoformat() if latest and latest.uploaded_at else None
-        data["has_tallied_submission"] = latest.status in TALLIED_STATUSES if latest else False
+    if agent.role == "agent" and agent.assigned_by:
+        cm = db.session.get(Agent, agent.assigned_by)
+        data["campaign_manager_name"] = cm.full_name if cm else None
+    if coverage is not None:
+        # Per assigned position and stream — see coverage_service.agent_coverage.
+        data.update(coverage.get(agent.id) or {})
     return data
+
+
+def _prefetch_geography(agents):
+    """Loads every station/ward/constituency/county the listed agents sit in
+    with four IN-queries, so _serialize's per-agent db.session.get calls
+    are identity-map hits instead of four round trips per agent."""
+    station_ids = {a.assigned_station_id for a in agents if a.assigned_station_id}
+    if not station_ids:
+        return
+    stations = PollingStation.query.filter(PollingStation.id.in_(station_ids)).all()
+    wards = Ward.query.filter(Ward.id.in_({s.ward_id for s in stations})).all()
+    constituencies = Constituency.query.filter(Constituency.id.in_({w.constituency_id for w in wards})).all()
+    County.query.filter(County.id.in_({c.county_id for c in constituencies})).all()
+    cm_ids = {a.assigned_by for a in agents if a.assigned_by}
+    if cm_ids:
+        Agent.query.filter(Agent.id.in_(cm_ids)).all()
+
+
+def can_manage(agent: Agent, caller_role: str, caller_id: str) -> bool:
+    """Whether the caller sits above `agent` in the campaign hierarchy:
+    admin over everyone; an aspirant over their own campaign managers and
+    those managers' field agents; a campaign manager over their own agents."""
+    if caller_role == "admin":
+        return True
+    if caller_role == "campaign_manager":
+        return agent.role == "agent" and str(agent.assigned_by) == caller_id
+    if caller_role == "aspirant":
+        if agent.role == "campaign_manager":
+            return str(agent.aspirant_id) == caller_id
+        if agent.role == "agent" and agent.assigned_by:
+            cm = db.session.get(Agent, agent.assigned_by)
+            return cm is not None and str(cm.aspirant_id) == caller_id
+    return False
 
 
 @bp.get("")
@@ -101,8 +132,10 @@ def list_agents():
         q = q.filter(Agent.aspirant_id == caller_identity)
     if request.args.get("awaiting_activation") == "true":
         q = q.filter(Agent.activated_at.is_(None))
-    with_coverage = request.args.get("with_coverage") == "true"
-    return jsonify([_serialize(a, with_coverage=with_coverage) for a in q.order_by(Agent.full_name).all()])
+    agents = q.order_by(Agent.full_name).all()
+    _prefetch_geography(agents)
+    coverage = agent_coverage(agents) if request.args.get("with_coverage") == "true" else None
+    return jsonify([_serialize(a, coverage) for a in agents])
 
 
 @bp.patch("/<uuid:agent_id>/activation")
@@ -125,10 +158,8 @@ def set_activation(agent_id):
     day — admin keeps the capability too, as a backstop, not because
     aspirant approval is provisional.
 
-    Suspending (`activated: false`) takes effect on the account's NEXT token —
-    existing JWTs stay valid for up to JWT_ACCESS_TOKEN_EXPIRES because there
-    is no revocation list yet (Phase 3.4). Rotate JWT_SECRET_KEY if you need a
-    suspension to bite immediately.
+    Suspending (`activated: false`) also bumps the account's token_version,
+    which revokes every token it holds on its very next request.
     """
     agent = db.session.get(Agent, agent_id)
     if not agent:
@@ -150,12 +181,27 @@ def set_activation(agent_id):
         raise ApiError("activated must be true or false")
 
     agent.activated_at = datetime.now(timezone.utc) if data["activated"] else None
+    if not data["activated"]:
+        # Revoke every outstanding token now (see app/__init__.py's
+        # token_revoked) — a suspended campaign manager used to keep full
+        # access for up to 12 hours.
+        agent.token_version = (agent.token_version or 0) + 1
     db.session.commit()
     return jsonify(_serialize(agent))
 
 
+def _assignment_state(agent: Agent):
+    """(station, positions, campaign manager) as plain comparable values —
+    ids may be str or UUID depending on whether they came from the request."""
+    return (
+        str(agent.assigned_station_id) if agent.assigned_station_id else None,
+        sorted(str(p.id) for p in agent.positions),
+        str(agent.assigned_by) if agent.assigned_by else None,
+    )
+
+
 @bp.patch("/<uuid:agent_id>/assignment")
-@role_required("campaign_manager", "admin")
+@role_required("campaign_manager", "admin", "aspirant")
 def assign_station(agent_id):
     """The only place an agent's station/position assignment can be set —
     not self-service at signup (see api/auth.py's register_agent, which
@@ -167,10 +213,21 @@ def assign_station(agent_id):
     `assigned_station_id` is cross-checked against whatever geography this
     agent's campaign-manager -> aspirant chain already implies (see
     services/candidates.py's inherited_assignment) — a station outside that
-    scope is rejected with 400 rather than silently accepted."""
+    scope is rejected with 400 rather than silently accepted.
+
+    An aspirant can do this too, for any agent under one of their own
+    campaign managers — so a campaign manager dropping out on election
+    morning doesn't strand their agents. Only an aspirant or admin may send
+    `campaign_manager_id`, which hands the agent over to another of that
+    aspirant's campaign managers. Every change is written to
+    assignment_log (GET /:id/assignment-log)."""
     agent = db.session.get(Agent, agent_id)
     if not agent or agent.role != "agent":
         raise ApiError("Not found", status_code=404)
+    caller_role = get_jwt().get("role")
+    if caller_role == "aspirant" and not can_manage(agent, caller_role, get_jwt_identity()):
+        raise ApiError("This agent isn't in your campaign", status_code=403)
+    before = _assignment_state(agent)
     # An agent now picks their campaign manager at signup (see
     # api/auth.py's register_agent), so assigned_by is set from day one —
     # a different campaign manager calling this is exactly the cross-CM
@@ -241,8 +298,67 @@ def assign_station(agent_id):
     # the assignment isn't "a managing CM" for that purpose, so leave
     # assigned_by untouched in that case rather than overwrite it with the
     # admin's own id.
-    if get_jwt().get("role") == "campaign_manager":
+    if caller_role == "campaign_manager":
         agent.assigned_by = get_jwt_identity()
+
+    if "campaign_manager_id" in data:
+        if caller_role not in ("aspirant", "admin"):
+            raise ApiError("Only the aspirant can move an agent to another campaign manager", status_code=403)
+        new_cm = db.session.get(Agent, data.get("campaign_manager_id")) if data.get("campaign_manager_id") else None
+        if not new_cm or new_cm.role != "campaign_manager":
+            raise ApiError("Unknown campaign manager", status_code=404)
+        if caller_role == "aspirant" and str(new_cm.aspirant_id) != get_jwt_identity():
+            raise ApiError("That campaign manager isn't in your campaign", status_code=403)
+        agent.assigned_by = new_cm.id
+
+    after = _assignment_state(agent)
+    if after != before:
+        db.session.add(
+            AssignmentLog(
+                agent_id=agent.id,
+                actor_id=get_jwt_identity(),
+                old_station_id=before[0],
+                new_station_id=after[0],
+                old_position_ids=before[1],
+                new_position_ids=after[1],
+                old_campaign_manager_id=before[2],
+                new_campaign_manager_id=after[2],
+            )
+        )
 
     db.session.commit()
     return jsonify(_serialize(agent))
+
+
+@bp.get("/<uuid:agent_id>/assignment-log")
+@role_required("campaign_manager", "admin", "aspirant")
+def assignment_log(agent_id):
+    """Every change to this agent's station/positions/campaign manager,
+    newest first — who made it and when."""
+    agent = db.session.get(Agent, agent_id)
+    if not agent or not can_manage(agent, get_jwt().get("role"), get_jwt_identity()):
+        raise ApiError("Not found", status_code=404)
+    rows = AssignmentLog.query.filter_by(agent_id=agent.id).order_by(AssignmentLog.created_at.desc()).all()
+    positions = {str(p.id): p.name for p in ElectivePosition.query.all()}
+    out = []
+    for row in rows:
+        d = row.to_dict()
+        d["old_position_names"] = [positions.get(pid, pid) for pid in d["old_position_ids"]]
+        d["new_position_names"] = [positions.get(pid, pid) for pid in d["new_position_ids"]]
+        out.append(d)
+    return jsonify(out)
+
+
+@bp.post("/<uuid:agent_id>/revoke-sessions")
+@role_required("campaign_manager", "admin", "aspirant")
+def revoke_sessions(agent_id):
+    """Signs the account out everywhere, immediately: a lost phone, a
+    departed agent, a campaign manager who switched sides. They can sign in
+    again with a fresh code (suspend a campaign manager via /activation to
+    stop that too)."""
+    agent = db.session.get(Agent, agent_id)
+    if not agent or not can_manage(agent, get_jwt().get("role"), get_jwt_identity()):
+        raise ApiError("Not found", status_code=404)
+    agent.token_version = (agent.token_version or 0) + 1
+    db.session.commit()
+    return jsonify({"ok": True})
