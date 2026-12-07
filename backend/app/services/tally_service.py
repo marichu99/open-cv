@@ -8,6 +8,8 @@ Only station-level ("A" form) approved submissions count toward the tally —
 B/C/D forms are stored for cross-validation, not summed again.
 """
 
+from collections import defaultdict
+
 from sqlalchemy import func
 
 from app.extensions import db
@@ -304,4 +306,112 @@ def votes_by_group(position, scope_id, level: str):
         "candidates": [{"candidate_id": str(c.id), "full_name": c.full_name} for c in candidates],
         "level": level,
         "groups": ordered,
+    }
+
+
+#: The level a race's results map opens at — one below its own scope.
+MAP_TOP_LEVEL = {"national": "county", "county": "constituency", "constituency": "ward", "ward": "station"}
+_MAP_LEVELS = ("county", "constituency", "ward", "station")
+_PARENT_LEVEL = {"constituency": "county", "ward": "constituency", "station": "ward"}
+
+
+def region_results(position, scope_id, level: str | None, parent_id: str | None):
+    """Results for the drill-down map: EVERY region at `level` under
+    `parent_id` (not just the ones reporting, unlike votes_by_group — a map
+    needs the silent regions too, to draw them as "no results yet"), each
+    with its station count, stations reported, and per-candidate votes."""
+    top = MAP_TOP_LEVEL[position.level]
+    level = level or top
+    if level not in _MAP_LEVELS or _MAP_LEVELS.index(level) < _MAP_LEVELS.index(top):
+        raise ValueError(f"'{level}' isn't inside a {position.level}-level race")
+    if level == top:
+        parent_id = None
+    elif not parent_id:
+        raise ValueError(f"parent_id is required to view {level}s")
+
+    form_type = f"{position.form_series}A"
+    region_id, region_name = {
+        "county": (County.id, County.name),
+        "constituency": (Constituency.id, Constituency.name),
+        "ward": (Ward.id, Ward.name),
+        "station": (PollingStation.id, PollingStation.name),
+    }[level]
+    geo_col = {"county": County.id, "constituency": Constituency.id, "ward": Ward.id}
+
+    def scoped(q):
+        q = (
+            q.join(Ward, Ward.id == PollingStation.ward_id)
+            .join(Constituency, Constituency.id == Ward.constituency_id)
+            .join(County, County.id == Constituency.county_id)
+        )
+        if scope_id and position.level != "national":
+            q = q.filter(geo_col[position.level] == scope_id)
+        if parent_id:
+            q = q.filter(geo_col[_PARENT_LEVEL[level]] == parent_id)
+        return q
+
+    stations = scoped(
+        db.session.query(region_id, region_name, func.count(PollingStation.id)).select_from(PollingStation)
+    ).group_by(region_id, region_name).all()
+
+    tallied = (
+        FormSubmission.query.filter(FormSubmission.position_id == position.id)
+        .filter(FormSubmission.form_type == form_type)
+        .filter(FormSubmission.status.in_(TALLIED_STATUSES))
+    )
+    reported = dict(
+        scoped(
+            db.session.query(region_id, func.count(func.distinct(PollingStation.id)))
+            .select_from(PollingStation)
+            .join(FormSubmission, FormSubmission.station_id == PollingStation.id)
+            .filter(FormSubmission.id.in_(tallied.with_entities(FormSubmission.id)))
+        ).group_by(region_id).all()
+    )
+    votes = defaultdict(dict)
+    for rid, candidate_id, total in scoped(
+        db.session.query(region_id, VoteRecord.candidate_id, func.sum(EFFECTIVE_VOTES))
+        .select_from(PollingStation)
+        .join(FormSubmission, FormSubmission.station_id == PollingStation.id)
+        .join(VoteRecord, VoteRecord.submission_id == FormSubmission.id)
+        .filter(FormSubmission.id.in_(tallied.with_entities(FormSubmission.id)))
+    ).group_by(region_id, VoteRecord.candidate_id):
+        votes[rid][str(candidate_id)] = int(total)
+
+    candidates = Candidate.query.filter_by(position_id=position.id, **_scope_kwargs(position, scope_id)).all()
+    regions = []
+    for rid, name, count in sorted(stations, key=lambda r: r[1]):
+        v = votes.get(rid, {})
+        leader = max(v, key=v.get) if v and max(v.values()) > 0 else None
+        regions.append({
+            "id": str(rid),
+            "name": name,
+            "stations_total": count,
+            "stations_reported": reported.get(rid, 0),
+            "votes": v,
+            "total_votes": sum(v.values()),
+            "leader_id": leader,
+        })
+
+    breadcrumbs = []
+    if parent_id:
+        lvl, node = _PARENT_LEVEL[level], db.session.get(
+            {"county": County, "constituency": Constituency, "ward": Ward}[_PARENT_LEVEL[level]], parent_id
+        )
+        while node is not None and lvl != position.level and _MAP_LEVELS.index(lvl) >= _MAP_LEVELS.index(top):
+            breadcrumbs.insert(0, {"level": lvl, "id": str(node.id), "name": node.name})
+            if lvl == "ward":
+                lvl, node = "constituency", db.session.get(Constituency, node.constituency_id)
+            elif lvl == "constituency":
+                lvl, node = "county", db.session.get(County, node.county_id)
+            else:
+                break
+
+    return {
+        "level": level,
+        "top_level": top,
+        "parent": breadcrumbs,
+        "candidates": [
+            {"candidate_id": str(c.id), "full_name": c.full_name, "party": c.party} for c in candidates
+        ],
+        "regions": regions,
     }

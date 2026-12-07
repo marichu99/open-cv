@@ -400,3 +400,30 @@ def test_otp_code_is_not_logged_when_debug_is_off(client, app, caplog, agent_sig
     with app.app_context():
         code = OtpCode.query.filter_by(phone_number="+254722000888").first().code
     assert not any(code in m for m in messages), "the OTP code leaked into the logs"
+
+
+def test_agent_signup_requires_consent_and_campaign_manager(client, campaign_manager_id):
+    no_consent = client.post(
+        "/api/auth/agents/register",
+        json={"full_name": "J. Nyaboke", "phone_number": "+254722000112", "campaign_manager_id": campaign_manager_id},
+    )
+    assert no_consent.status_code == 400
+
+    no_manager = client.post(
+        "/api/auth/agents/register",
+        json={"full_name": "J. Nyaboke", "phone_number": "+254722000112", "consent": True},
+    )
+    assert no_manager.status_code == 400
+
+
+def test_campaign_manager_signup_notifies_their_aspirant(client, app, cm_signup, aspirant_id):
+    client.post(
+        "/api/auth/campaign_managers/register",
+        json=cm_signup(full_name="New Manager", phone_number="+254733000701", email="new.manager2@example.com"),
+    )
+    from app.models import Notification
+
+    with app.app_context():
+        [n] = Notification.query.all()
+        assert str(n.recipient_id) == aspirant_id
+        assert n.kind == "campaign_manager_pending"

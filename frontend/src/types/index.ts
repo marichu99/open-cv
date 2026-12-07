@@ -33,6 +33,7 @@ export interface Agent {
   /** Field-agent only, and only on responses that resolve it (GET /api/auth/me,
    *  GET /api/agents) — undefined elsewhere. See InheritedAssignment below. */
   inherited_assignment?: InheritedAssignment | null;
+  last_seen_at?: string | null;
 }
 
 /** What a field agent's campaign-manager -> aspirant chain already implies
@@ -57,10 +58,157 @@ export interface AgentWithAssignment extends Agent {
   position_names: string[];
   /** Field-agent only — null for every other role. */
   inherited_assignment: InheritedAssignment | null;
+  /** Field-agent only: who they report to. */
+  campaign_manager_name?: string | null;
+  stream_count?: number;
+  last_seen_at?: string | null;
   /** Present only when fetched with ?with_coverage=true. */
   latest_submission_status?: SubmissionStatus | null;
   latest_submission_at?: string | null;
+  /** Every assigned race, every stream of the station, counted. */
   has_tallied_submission?: boolean;
+  coverage?: PositionCoverage[];
+  forms_expected?: number;
+  forms_counted?: number;
+  last_check_in?: { kind: CheckInKind; created_at: string } | null;
+}
+
+/** One assigned race for one field agent — see backend
+ *  coverage_service.agent_coverage. Stream counts are station-wide: a
+ *  3-stream station needs 3 counted forms, whichever agents sent them. */
+export interface PositionCoverage {
+  position_id: string;
+  position_name: string;
+  streams_expected: number;
+  streams_counted: number;
+  status: "counted" | "partial" | "in_progress" | "problem" | "missing";
+  my_latest_status: SubmissionStatus | null;
+  my_latest_at: string | null;
+}
+
+export type CheckInKind = "practice_upload" | "arrived" | "polls_opened" | "counting_started";
+
+export interface CheckIn {
+  id: string;
+  agent_id: string;
+  kind: CheckInKind;
+  station_id: string | null;
+  latitude: number | null;
+  longitude: number | null;
+  accuracy_m: number | null;
+  passed: boolean | null;
+  note: string | null;
+  created_at: string;
+}
+
+export type MapLevel = "county" | "constituency" | "ward" | "station";
+
+export interface Breadcrumb {
+  level: MapLevel;
+  id: string;
+  name: string;
+}
+
+export type StationState = "counted" | "partial" | "in_progress" | "problem" | "awaiting" | "unstaffed";
+
+export interface CoverageRegion {
+  id: string;
+  name: string;
+  stations_total: number;
+  forms_expected: number;
+  forms_counted: number;
+  coverage_pct: number;
+  registered_voters: number;
+  voters_counted: number;
+  agents_assigned: number;
+  agents_checked_in: number;
+  states: Record<StationState, number>;
+  /** level === "station" only */
+  state?: StationState;
+  streams_counted?: number;
+  overdue?: boolean;
+  last_upload_at?: string | null;
+  agents?: { id: string; full_name: string; phone_number: string; last_seen_at: string | null; checked_in: boolean }[];
+  other_agents?: number;
+}
+
+export interface CoverageAlert {
+  severity: "critical" | "warning";
+  kind: "overdue" | "unstaffed" | "problem" | "not_checked_in";
+  count: number;
+  message: string;
+}
+
+export interface CoverageResponse {
+  race: { position: ElectivePosition; scope: { id: string; name: string; level: PositionLevel } | null };
+  level: MapLevel;
+  top_level: MapLevel;
+  parent: Breadcrumb[];
+  summary: CoverageRegion;
+  alerts: CoverageAlert[];
+  regions: CoverageRegion[];
+}
+
+export interface ResultsRegion {
+  id: string;
+  name: string;
+  stations_total: number;
+  stations_reported: number;
+  votes: Record<string, number>;
+  total_votes: number;
+  leader_id: string | null;
+}
+
+export interface ResultsMap {
+  level: MapLevel;
+  top_level: MapLevel;
+  parent: Breadcrumb[];
+  candidates: { candidate_id: string; full_name: string; party: string | null }[];
+  regions: ResultsRegion[];
+}
+
+export interface CampaignManagerScore {
+  id: string;
+  full_name: string;
+  phone_number: string;
+  activated: boolean;
+  last_seen_at: string | null;
+  agents_total: number;
+  agents_assigned: number;
+  agents_practiced: number;
+  agents_checked_in: number;
+  stations_covered: number;
+  forms_expected: number;
+  forms_counted: number;
+  submissions: number;
+  submissions_flagged: number;
+  flag_rate: number | null;
+  median_minutes_after_close: number | null;
+}
+
+export interface AppNotification {
+  id: string;
+  kind: "submission_flagged" | "submission_rejected" | "submission_duplicate" | "campaign_manager_pending";
+  title: string;
+  body: string | null;
+  submission_id: string | null;
+  subject_agent_id: string | null;
+  created_at: string;
+  read: boolean;
+}
+
+export interface AssignmentLogEntry {
+  id: string;
+  agent_id: string;
+  actor_id: string | null;
+  actor_name: string | null;
+  old_station_name: string | null;
+  new_station_name: string | null;
+  old_position_names: string[];
+  new_position_names: string[];
+  old_campaign_manager_name: string | null;
+  new_campaign_manager_name: string | null;
+  created_at: string;
 }
 
 export interface County {

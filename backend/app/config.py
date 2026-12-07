@@ -83,6 +83,15 @@ class Config:
     EXTRACTION_WORKER_URL = os.environ.get("EXTRACTION_WORKER_URL")
     TASKS_INVOKER_SERVICE_ACCOUNT = os.environ.get("TASKS_INVOKER_SERVICE_ACCOUNT")
 
+    # Election-day timing (ISO-8601, e.g. 2027-08-10T06:00:00+03:00). Both
+    # optional; they only switch on the time-based coverage alerts — agents
+    # not checked in after polls open, stations still uncounted
+    # REPORTING_GRACE_HOURS after polls close — and the scorecard's
+    # "minutes after close" column. See services/coverage_service.py.
+    POLLS_OPEN_AT = os.environ.get("POLLS_OPEN_AT")
+    POLLS_CLOSE_AT = os.environ.get("POLLS_CLOSE_AT")
+    REPORTING_GRACE_HOURS = float(os.environ.get("REPORTING_GRACE_HOURS", "3"))
+
 
 class TestConfig(Config):
     TESTING = True

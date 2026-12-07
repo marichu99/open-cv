@@ -2,241 +2,23 @@ import { useCallback, useEffect, useState } from "react";
 import { ClipboardList } from "lucide-react";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
+import { getSocket } from "@/lib/socket";
 import { useAuth } from "@/lib/auth-context";
-import { useCounties, useConstituencies, useWards, useStations, useSubmissionsFeed, useDiscrepancyReport } from "@/lib/hooks";
+import { useCounties, useConstituencies, useWards, useSubmissionsFeed, useDiscrepancyReport } from "@/lib/hooks";
 import { Card, CardHeader, CardTitle, CardDescription, CardContent } from "@/components/ui/card";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from "@/components/ui/dialog";
 import { SubmissionsTable } from "@/components/dashboard/SubmissionsTable";
 import { SubmissionAuditPanel } from "@/components/dashboard/SubmissionAuditPanel";
 import { DiscrepancyReportDialog } from "@/components/dashboard/DiscrepancyReportDialog";
-import { positionLabel, cn } from "@/lib/utils";
+import { AssignmentDialog } from "@/components/campaign/AssignmentDialog";
+import { AgentActionButtons, AgentCoverageBadges, AgentReadiness, AssignmentHistoryDialog } from "@/components/campaign/AgentTools";
+import { CoverageMapCard } from "@/components/maps/CoverageMapCard";
+import { positionLabel } from "@/lib/utils";
 import type { AgentWithAssignment, Candidate, ElectivePosition, PositionLevel } from "@/types";
-
-function AssignmentDialog({
-  agent,
-  onClose,
-  onSaved,
-}: {
-  agent: AgentWithAssignment | null;
-  onClose: () => void;
-  onSaved: () => void;
-}) {
-  const [countyId, setCountyId] = useState<string | null>(null);
-  const [constituencyId, setConstituencyId] = useState<string | null>(null);
-  const [wardId, setWardId] = useState<string | null>(null);
-  const [stationId, setStationId] = useState<string | null>(null);
-  const [positionIds, setPositionIds] = useState<string[]>([]);
-  const [positions, setPositions] = useState<ElectivePosition[]>([]);
-  const [busy, setBusy] = useState(false);
-
-  function togglePosition(id: string) {
-    setPositionIds((prev) => (prev.includes(id) ? prev.filter((p) => p !== id) : [...prev, id]));
-  }
-
-  const counties = useCounties();
-  const constituencies = useConstituencies(countyId);
-  const wards = useWards(constituencyId);
-  const stations = useStations(wardId);
-
-  useEffect(() => {
-    api.get<ElectivePosition[]>("/api/positions").then((res) => setPositions(res.data));
-  }, []);
-
-  useEffect(() => {
-    if (!agent) return;
-    setStationId(agent.assigned_station_id ?? null);
-    if (agent.assigned_station_id) {
-      // A station is already set — resolve its own chain, same as before.
-      // (Also covers position_ids: leave the campaign manager's earlier
-      // choice exactly as it was rather than re-deriving it.)
-      setPositionIds(agent.position_ids);
-      api.get(`/api/geography/stations/${agent.assigned_station_id}/ancestors`).then((res) => {
-        const { ward, constituency, county } = res.data;
-        if (county) setCountyId(county.id);
-        if (constituency) setConstituencyId(constituency.id);
-        if (ward) setWardId(ward.id);
-      });
-      return;
-    }
-
-    // No station yet — start from what this agent's campaign-manager ->
-    // aspirant chain already implies (see backend services/candidates.py's
-    // inherited_assignment) instead of a blank slate across all 47
-    // counties. The campaign manager still has to pick ward + station
-    // themselves; this just saves re-deriving the obvious county/race, and
-    // the backend rejects a station outside it regardless of what's shown
-    // here (see assign_station's cross-check).
-    const inherited = agent.inherited_assignment;
-    setPositionIds(agent.position_ids.length > 0 || !inherited?.position ? agent.position_ids : [inherited.position.id]);
-    setCountyId(inherited?.county?.id ?? null);
-    setConstituencyId(inherited?.constituency?.id ?? null);
-    setWardId(inherited?.ward?.id ?? null);
-  }, [agent]);
-
-  async function save() {
-    if (!agent) return;
-    setBusy(true);
-    try {
-      await api.patch(`/api/agents/${agent.id}/assignment`, {
-        assigned_station_id: stationId,
-        position_ids: positionIds,
-      });
-      toast.success("Assignment updated");
-      onSaved();
-      onClose();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Could not update assignment");
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  return (
-    <Dialog open={!!agent} onOpenChange={(open) => !open && onClose()}>
-      <DialogContent>
-        <DialogHeader>
-          <DialogTitle>Assign {agent?.full_name}</DialogTitle>
-          <DialogDescription>
-            Set the ward/polling station this agent reports from and the elective position(s) they're tracking — one
-            agent at a station commonly covers more than one race at once.
-          </DialogDescription>
-        </DialogHeader>
-
-        {agent?.inherited_assignment && !agent.assigned_station_id && (
-          <p className="rounded-md bg-muted/60 p-2.5 text-xs text-muted-foreground">
-            Pre-filled from <span className="font-medium text-foreground">{agent.inherited_assignment.aspirant_name}</span>'s{" "}
-            {agent.inherited_assignment.position ? positionLabel(agent.inherited_assignment.position.name) : "race"}
-            {agent.inherited_assignment.county || agent.inherited_assignment.constituency || agent.inherited_assignment.ward
-              ? " in " +
-                [
-                  agent.inherited_assignment.ward?.name,
-                  agent.inherited_assignment.constituency?.name,
-                  agent.inherited_assignment.county?.name,
-                ]
-                  .filter(Boolean)[0]
-              : ""}
-            . Just narrow it down to the ward and polling station below.
-          </p>
-        )}
-
-        <div className="flex flex-col gap-4">
-          <div className="flex flex-col gap-1.5">
-            <label className="text-xs font-medium uppercase text-muted-foreground">Elective positions</label>
-            <div className="flex flex-col gap-1.5 rounded-md border border-border p-3">
-              {positions.map((p) => (
-                <label key={p.id} className="flex items-center gap-2 text-sm">
-                  <input
-                    type="checkbox"
-                    className={cn("size-4 rounded border-border accent-primary")}
-                    checked={positionIds.includes(p.id)}
-                    onChange={() => togglePosition(p.id)}
-                  />
-                  {positionLabel(p.name)}
-                </label>
-              ))}
-            </div>
-          </div>
-
-          <div className="flex flex-col gap-1.5">
-            <label className="text-xs font-medium uppercase text-muted-foreground">County</label>
-            <Select
-              value={countyId ?? ""}
-              onValueChange={(v) => {
-                setCountyId(v);
-                setConstituencyId(null);
-                setWardId(null);
-                setStationId(null);
-              }}
-            >
-              <SelectTrigger>
-                <SelectValue placeholder="Select county" />
-              </SelectTrigger>
-              <SelectContent>
-                {counties.map((c) => (
-                  <SelectItem key={c.id} value={c.id}>
-                    {c.name}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
-
-          <div className="flex flex-col gap-1.5">
-            <label className="text-xs font-medium uppercase text-muted-foreground">Constituency</label>
-            <Select
-              value={constituencyId ?? ""}
-              onValueChange={(v) => {
-                setConstituencyId(v);
-                setWardId(null);
-                setStationId(null);
-              }}
-              disabled={!countyId}
-            >
-              <SelectTrigger>
-                <SelectValue placeholder="Select constituency" />
-              </SelectTrigger>
-              <SelectContent>
-                {constituencies.map((c) => (
-                  <SelectItem key={c.id} value={c.id}>
-                    {c.name}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
-
-          <div className="flex flex-col gap-1.5">
-            <label className="text-xs font-medium uppercase text-muted-foreground">Ward</label>
-            <Select
-              value={wardId ?? ""}
-              onValueChange={(v) => {
-                setWardId(v);
-                setStationId(null);
-              }}
-              disabled={!constituencyId}
-            >
-              <SelectTrigger>
-                <SelectValue placeholder="Select ward" />
-              </SelectTrigger>
-              <SelectContent>
-                {wards.map((w) => (
-                  <SelectItem key={w.id} value={w.id}>
-                    {w.name}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
-
-          <div className="flex flex-col gap-1.5">
-            <label className="text-xs font-medium uppercase text-muted-foreground">Polling station</label>
-            <Select value={stationId ?? ""} onValueChange={setStationId} disabled={!wardId}>
-              <SelectTrigger>
-                <SelectValue placeholder="Select station" />
-              </SelectTrigger>
-              <SelectContent>
-                {stations.map((s) => (
-                  <SelectItem key={s.id} value={s.id}>
-                    {s.name}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
-
-          <Button onClick={save} disabled={busy}>
-            {busy ? "Saving…" : "Save assignment"}
-          </Button>
-        </div>
-      </DialogContent>
-    </Dialog>
-  );
-}
 
 function scopeIdFor(level: PositionLevel | undefined, countyId: string | null, constituencyId: string | null, wardId: string | null) {
   if (level === "county") return countyId;
@@ -283,6 +65,14 @@ function CandidatesCard() {
   }, [positionId, position?.level, countyId, constituencyId, wardId, scopeReady]);
 
   useEffect(() => load(), [load]);
+  // Coverage columns change as forms are counted.
+  useEffect(() => {
+    const socket = getSocket();
+    socket.on("tally_updated", load);
+    return () => {
+      socket.off("tally_updated", load);
+    };
+  }, [load]);
 
   async function addCandidate() {
     if (!positionId || !newName.trim()) return;
@@ -470,6 +260,7 @@ export function CampaignManagerPage() {
   const { agent: me } = useAuth();
   const [agents, setAgents] = useState<AgentWithAssignment[]>([]);
   const [activeAgent, setActiveAgent] = useState<AgentWithAssignment | null>(null);
+  const [historyFor, setHistoryFor] = useState<AgentWithAssignment | null>(null);
   const [activeSubmissionId, setActiveSubmissionId] = useState<string | null>(null);
   // Only true when the currently-open submission was reached via the
   // discrepancy report's "View" — drives whether the audit panel shows a
@@ -480,7 +271,7 @@ export function CampaignManagerPage() {
   const { data: discrepancyReport } = useDiscrepancyReport(reportOpen);
 
   const load = useCallback(() => {
-    api.get<AgentWithAssignment[]>("/api/agents").then((res) => setAgents(res.data));
+    api.get<AgentWithAssignment[]>("/api/agents", { params: { with_coverage: "true" } }).then((res) => setAgents(res.data));
   }, []);
 
   useEffect(() => load(), [load]);
@@ -500,6 +291,8 @@ export function CampaignManagerPage() {
         </p>
       </div>
 
+      {me?.role === "campaign_manager" && <CoverageMapCard />}
+
       <Card>
         <CardHeader>
           <CardTitle>Agents</CardTitle>
@@ -512,8 +305,9 @@ export function CampaignManagerPage() {
                 <TableHead>Agent</TableHead>
                 <TableHead>Phone</TableHead>
                 <TableHead>Status</TableHead>
-                <TableHead>Position</TableHead>
+                <TableHead>Races</TableHead>
                 <TableHead>Assignment</TableHead>
+                <TableHead>Readiness</TableHead>
                 <TableHead />
               </TableRow>
             </TableHeader>
@@ -529,13 +323,7 @@ export function CampaignManagerPage() {
                   </TableCell>
                   <TableCell>
                     {a.position_names.length > 0 ? (
-                      <div className="flex flex-wrap gap-1">
-                        {a.position_names.map((name) => (
-                          <Badge key={name} variant="neutral">
-                            {positionLabel(name)}
-                          </Badge>
-                        ))}
-                      </div>
+                      <AgentCoverageBadges agent={a} />
                     ) : (
                       <span className="text-muted-foreground">Unassigned</span>
                     )}
@@ -546,15 +334,19 @@ export function CampaignManagerPage() {
                       : "Unassigned"}
                   </TableCell>
                   <TableCell>
+                    <AgentReadiness agent={a} />
+                  </TableCell>
+                  <TableCell className="whitespace-nowrap text-right">
                     <Button size="sm" variant="outline" onClick={() => setActiveAgent(a)}>
                       Assign
                     </Button>
+                    <AgentActionButtons agent={a} onHistory={() => setHistoryFor(a)} />
                   </TableCell>
                 </TableRow>
               ))}
               {agents.length === 0 && (
                 <TableRow>
-                  <TableCell colSpan={6} className="py-8 text-center text-muted-foreground">
+                  <TableCell colSpan={7} className="py-8 text-center text-muted-foreground">
                     No agents yet.
                   </TableCell>
                 </TableRow>
@@ -565,6 +357,7 @@ export function CampaignManagerPage() {
       </Card>
 
       <AssignmentDialog agent={activeAgent} onClose={() => setActiveAgent(null)} onSaved={load} />
+      <AssignmentHistoryDialog agent={historyFor} onClose={() => setHistoryFor(null)} />
 
       <Card>
         <CardHeader>

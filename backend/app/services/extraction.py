@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from flask import current_app
 
 from app.extensions import db, socketio
+from app.services import notifications
 from app.models import ElectivePosition, FormSubmission, VoteRecord
 from app.services.candidates import get_or_create_candidate, geo_scope_for_position
 from app.services.cv_pipeline import get_extraction_service
@@ -107,6 +108,7 @@ def _run_extraction(submission: FormSubmission, local_path: str, run) -> None:
         submission.status = "extraction_failed"
         submission.warnings = [mismatch]
         db.session.commit()
+        notifications.submission_rejected(submission)
         return
 
     with run.step("location_check"):
@@ -120,6 +122,7 @@ def _run_extraction(submission: FormSubmission, local_path: str, run) -> None:
             + ". Please retake it for the correct station."
         ]
         db.session.commit()
+        notifications.submission_rejected(submission)
         return
 
     location = result.detected_location

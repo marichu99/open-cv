@@ -8,6 +8,7 @@ import { getSocket } from "@/lib/socket";
 import { useAuth } from "@/lib/auth-context";
 import { useCounties, useConstituencies, useWards, useStations } from "@/lib/hooks";
 import { Card, CardHeader, CardTitle, CardDescription, CardContent } from "@/components/ui/card";
+import { ReadinessCard } from "@/components/field/ReadinessCard";
 import { Label } from "@/components/ui/label";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
@@ -288,6 +289,7 @@ function UploadForm() {
 
   return (
     <div className="grid gap-6 md:grid-cols-[320px_1fr]">
+      <div className="flex flex-col gap-6">
       <Card className="h-fit">
         <CardHeader>
           <CardTitle>Tally333</CardTitle>
@@ -421,6 +423,8 @@ function UploadForm() {
           )}
         </CardContent>
       </Card>
+      <ReadinessCard hasStation={!!agent?.assigned_station_id} />
+      </div>
 
       <Card>
         <CardHeader>

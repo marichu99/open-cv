@@ -100,6 +100,16 @@ class Agent(db.Model):
     #: asked again, rather than silently treating stale consent as current.
     privacy_policy_version = db.Column(db.Text)
 
+    #: Carried in every JWT as the `tv` claim and compared on each request
+    #: (see app/__init__.py's token_in_blocklist_loader). Bumping it signs the
+    #: account out everywhere immediately — a suspension no longer has to
+    #: wait out JWT_ACCESS_TOKEN_EXPIRES (12h, i.e. all of polling day).
+    token_version = db.Column(db.Integer, nullable=False, default=0, server_default="0")
+    #: Last authenticated request, throttled to one write per few minutes
+    #: (same loader). Lets a campaign manager tell a quiet agent from one
+    #: whose phone died, before results are due rather than after.
+    last_seen_at = db.Column(db.DateTime(timezone=True))
+
     positions = db.relationship("ElectivePosition", secondary=agent_position, order_by="ElectivePosition.form_series")
     candidate = db.relationship("Candidate")
     # foreign_keys is required here — Agent already has a second self-FK
@@ -139,6 +149,7 @@ class Agent(db.Model):
             "aspirant_id": str(self.aspirant_id) if self.aspirant_id else None,
             "aspirant_name": self.aspirant.full_name if self.aspirant else None,
             "privacy_consent_at": self.privacy_consent_at.isoformat() if self.privacy_consent_at else None,
+            "last_seen_at": self.last_seen_at.isoformat() if self.last_seen_at else None,
         }
 
 

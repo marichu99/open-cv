@@ -16,6 +16,10 @@ import type {
   FormSubmission,
   AgentWithAssignment,
   DiscrepancyReport,
+  ResultsMap,
+  CoverageResponse,
+  CampaignManagerScore,
+  MapLevel,
 } from "@/types";
 
 // Lazy, cascading geography fetches — at national scale (47 counties, 290
@@ -69,10 +73,19 @@ export function useStations(wardId: string | null) {
 /** Refetches whenever the backend emits `tally_updated`, plus a light poll as a fallback. */
 function useLiveResource<T>(path: string | null, initial: T, pollMs = 20000) {
   const [data, setData] = useState<T>(initial);
+  // Which path `data` was fetched for — lets a drill-down tell fresh data
+  // for the level it just opened apart from the previous level's leftovers.
+  const [loadedPath, setLoadedPath] = useState<string | null>(null);
 
   const refresh = useCallback(() => {
     if (!path) return;
-    api.get<T>(path).then((res) => setData(res.data)).catch(() => {});
+    api
+      .get<T>(path)
+      .then((res) => {
+        setData(res.data);
+        setLoadedPath(path);
+      })
+      .catch(() => {});
   }, [path]);
 
   useEffect(() => {
@@ -87,7 +100,7 @@ function useLiveResource<T>(path: string | null, initial: T, pollMs = 20000) {
     };
   }, [refresh, pollMs, path]);
 
-  return { data, refresh };
+  return { data, refresh, loadedPath };
 }
 
 /** Positions with at least one real submission so far, plus every position's
@@ -235,4 +248,50 @@ export function useAgentsWithCoverage() {
   }, [refresh]);
 
   return { agents, refresh };
+}
+
+function withParams(base: string, params: Record<string, string | null | undefined>) {
+  const q = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) if (v) q.set(k, v);
+  const qs = q.toString();
+  return qs ? `${base}?${qs}` : base;
+}
+
+/** One level of the public results map — every region at `level` under
+ * `parentId`, reporting or not (GET /api/tally/map). `data` is null until
+ * the response for exactly this level has arrived. */
+export function useResultsMap(
+  positionId: string | null,
+  scopeId: string | null,
+  scopeRequired: boolean,
+  level: MapLevel | null,
+  parentId: string | null,
+) {
+  const path =
+    positionId && (!scopeRequired || scopeId)
+      ? withParams("/api/tally/map", { position_id: positionId, scope_id: scopeId, level, parent_id: parentId })
+      : null;
+  const { data, loadedPath } = useLiveResource<ResultsMap | null>(path, null);
+  return path && loadedPath === path ? data : null;
+}
+
+/** One level of the campaign coverage drill-down (GET /api/coverage/regions)
+ * — the caller's own race for an aspirant/campaign manager. */
+export function useCoverage(level: MapLevel | null, parentId: string | null, enabled = true) {
+  const path = enabled ? withParams("/api/coverage/regions", { level, parent_id: parentId }) : null;
+  const { data, loadedPath, refresh } = useLiveResource<CoverageResponse | null>(path, null);
+  useEffect(() => {
+    // Extraction finishing (or failing) changes a station's state too, not
+    // just a counted submission.
+    const socket = getSocket();
+    socket.on("submission_processed", refresh);
+    return () => {
+      socket.off("submission_processed", refresh);
+    };
+  }, [refresh]);
+  return path && loadedPath === path ? data : null;
+}
+
+export function useCampaignManagerScores(enabled = true) {
+  return useLiveResource<CampaignManagerScore[]>(enabled ? "/api/coverage/campaign-managers" : null, []);
 }

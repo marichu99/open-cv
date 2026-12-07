@@ -4,6 +4,7 @@ from flask import Blueprint, request, jsonify
 from flask_jwt_extended import get_jwt_identity
 
 from app.extensions import db, socketio
+from app.services import notifications
 from app.models import FormSubmission, VerificationLog
 from app.models.submission import TALLIED_STATUSES
 from app.services.dedup import supersede
@@ -77,5 +78,7 @@ def review_submission(submission_id):
 
     if submission.status in TALLIED_STATUSES:
         socketio.emit("tally_updated", {"submission_id": str(submission.id)})
+    if action == "mark_duplicate":
+        notifications.submission_duplicate(submission)
 
     return jsonify(submission.to_dict())
