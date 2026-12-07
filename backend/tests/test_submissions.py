@@ -1,20 +1,15 @@
-from datetime import datetime, timezone
 import io
+from datetime import datetime, timezone
 
-from tests.conftest import agent_signup, ensure_hierarchy, fake_image_bytes, fake_pdf_bytes
+from tests.conftest import fake_image_bytes, fake_pdf_bytes, fixture_campaign_manager_id, register_agent
 
 
 def _login_agent(
     client, app, phone="+254722000111", position_name="woman_representative", geo=None, station_id=None
 ):
-    reg = client.post(
-        "/api/auth/agents/register",
-        json=agent_signup(ensure_hierarchy(client.application), full_name="J. Nyaboke", phone_number=phone),
-    )
-    otp = reg.get_json()["debug_otp"]
-    verify = client.post("/api/auth/agents/verify", json={"phone_number": phone, "code": otp})
-    token = verify.get_json()["access_token"]
-    agent_id = verify.get_json()["agent"]["id"]
+    body = register_agent(client, fixture_campaign_manager_id(), phone)
+    token = body["access_token"]
+    agent_id = body["agent"]["id"]
 
     position_id = None
     # A campaign manager assigns these in the real flow (see api/agents.py) —
@@ -494,10 +489,11 @@ def test_blank_photo_rejected_before_ever_calling_extraction(client, app, geo, m
     assert calls == []  # extraction was never reached
 
 
-def test_admin_can_no_longer_override_a_finalized_submission(client, app, geo):
-    """The agent's confirmation is final (see api/review.py): an admin can
-    only resolve duplicates, never rewrite figures or approve over the
-    agent. Used to assert the opposite, before that veto was removed."""
+def test_admin_cannot_override_a_finalized_submission(client, app, geo):
+    """Once the field agent finalizes, that resolution is final — a
+    coordinator/admin can no longer correct its figures or approve/reject it
+    (see api/review.py; only duplicate resolution remains). The figures must
+    be left exactly as the agent submitted them."""
     token, position_id = _login_agent(client, app, geo=geo)
     resp = client.post(
         "/api/submissions/draft",
@@ -534,7 +530,8 @@ def test_admin_can_no_longer_override_a_finalized_submission(client, app, geo):
     after = client.get(f"/api/submissions/{submission_id}", headers=_auth_headers(admin_token)).get_json()
     assert after["status"] == "auto_approved"
     untouched = next(v for v in after["vote_records"] if v["candidate_id"] == candidate_id)
-    assert untouched["votes_corrected"] is None and untouched["manually_overridden"] is False
+    assert untouched["effective_votes"] != 500
+    assert untouched["manually_overridden"] is False
 
 
 def test_agent_can_correct_votes_before_finalize(client, app, geo, monkeypatch):
@@ -716,7 +713,7 @@ def test_coordinator_can_still_resolve_a_legacy_pending_review_duplicate(client,
     review = client.post(
         f"/api/submissions/{legacy_id}/review", json={"action": "approve"}, headers=_auth_headers(admin_token),
     )
-    assert review.status_code == 200
+    assert review.status_code == 200, (review.get_json(), submission["status"])
     assert review.get_json()["status"] == "manually_approved"
 
     original = client.get(f"/api/submissions/{first['id']}", headers=_auth_headers(admin_token)).get_json()

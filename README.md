@@ -8,7 +8,7 @@ in real time as submissions are approved. Covers all 6 elective positions
 real national geography (47 counties, 290 constituencies, ~1,450 wards,
 ~24.6k polling stations).
 
-**Live dashboard:** https://project-x-477317.web.app/dashboard — public,
+**Live dashboard:** https://tally.trovana-hub.com/dashboard — public,
 no account needed.
 
 This repo has two parts:
@@ -174,5 +174,7 @@ PDF uploads (scanned forms) are converted to an image server-side first
 
 ## Deployment
 
-See [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) for the target GCP
-architecture (Cloud Run, Cloud SQL, Cloud Storage, Secret Manager).
+Production runs on a single VM with docker compose, deployed automatically
+by GitHub Actions on every merge to `main` (tests first, then build, migrate
+and restart the backend and frontend containers). See
+[`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md).
