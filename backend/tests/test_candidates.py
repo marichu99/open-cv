@@ -2,7 +2,10 @@ def _otp_login(client, phone, full_name, role, email):
     from app.extensions import db
     from app.models import Agent
 
-    agent = Agent(full_name=full_name, phone_number=phone, role=role, email=email)
+    from datetime import datetime, timezone
+
+    # Privileged accounts are inert until activated (Agent.effective_role).
+    agent = Agent(full_name=full_name, phone_number=phone, role=role, email=email, activated_at=datetime.now(timezone.utc))
     db.session.add(agent)
     db.session.commit()
     otp_req = client.post("/api/auth/agents/otp/request", json={"phone_number": phone})

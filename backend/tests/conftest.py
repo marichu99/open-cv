@@ -85,3 +85,44 @@ def fake_pdf_bytes():
     buf = doc.tobytes()
     doc.close()
     return io.BytesIO(buf)
+
+
+def ensure_hierarchy(app):
+    """The chain every self-signup now hangs off: an aspirant (signup for a
+    campaign manager requires picking one) and an activated campaign manager
+    under them (signup for a field agent requires picking one). Created on
+    first call, reused after. Returns their ids."""
+    from datetime import datetime, timezone
+
+    from app.models import Agent
+
+    with app.app_context():
+        aspirant = Agent.query.filter_by(phone_number="+254700005550").first()
+        if not aspirant:
+            aspirant = Agent(full_name="Fixture Aspirant", phone_number="+254700005550", role="aspirant",
+                             email="fixture.aspirant@example.com")
+            db.session.add(aspirant)
+            db.session.flush()
+            cm = Agent(full_name="Fixture Manager", phone_number="+254700005551", role="campaign_manager",
+                       email="fixture.manager@example.com", aspirant_id=aspirant.id,
+                       activated_at=datetime.now(timezone.utc))
+            db.session.add(cm)
+            db.session.commit()
+        cm = Agent.query.filter_by(phone_number="+254700005551").one()
+        return {"aspirant_id": str(aspirant.id), "campaign_manager_id": str(cm.id)}
+
+
+@pytest.fixture()
+def hierarchy(app):
+    return ensure_hierarchy(app)
+
+
+def agent_signup(hierarchy, **fields):
+    """A valid /agents/register body: consent given, reporting to the
+    fixture campaign manager. `fields` supplies/overrides the rest."""
+    return {"consent": True, "campaign_manager_id": hierarchy["campaign_manager_id"], **fields}
+
+
+def campaign_manager_signup(hierarchy, **fields):
+    """A valid /campaign_managers/register body under the fixture aspirant."""
+    return {"consent": True, "aspirant_id": hierarchy["aspirant_id"], **fields}

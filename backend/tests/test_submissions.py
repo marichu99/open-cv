@@ -1,12 +1,16 @@
+from datetime import datetime, timezone
 import io
 
-from tests.conftest import fake_image_bytes, fake_pdf_bytes
+from tests.conftest import agent_signup, ensure_hierarchy, fake_image_bytes, fake_pdf_bytes
 
 
 def _login_agent(
     client, app, phone="+254722000111", position_name="woman_representative", geo=None, station_id=None
 ):
-    reg = client.post("/api/auth/agents/register", json={"full_name": "J. Nyaboke", "phone_number": phone})
+    reg = client.post(
+        "/api/auth/agents/register",
+        json=agent_signup(ensure_hierarchy(client.application), full_name="J. Nyaboke", phone_number=phone),
+    )
     otp = reg.get_json()["debug_otp"]
     verify = client.post("/api/auth/agents/verify", json={"phone_number": phone, "code": otp})
     token = verify.get_json()["access_token"]
@@ -490,7 +494,10 @@ def test_blank_photo_rejected_before_ever_calling_extraction(client, app, geo, m
     assert calls == []  # extraction was never reached
 
 
-def test_admin_can_correct_and_approve(client, app, geo):
+def test_admin_can_no_longer_override_a_finalized_submission(client, app, geo):
+    """The agent's confirmation is final (see api/review.py): an admin can
+    only resolve duplicates, never rewrite figures or approve over the
+    agent. Used to assert the opposite, before that veto was removed."""
     token, position_id = _login_agent(client, app, geo=geo)
     resp = client.post(
         "/api/submissions/draft",
@@ -506,7 +513,7 @@ def test_admin_can_correct_and_approve(client, app, geo):
     from app.extensions import db
     from app.models import Agent
 
-    admin = Agent(full_name="Admin", phone_number="+254700009999", role="admin", email="admin.fixture@example.com")
+    admin = Agent(full_name="Admin", phone_number="+254700009999", role="admin", email="admin.fixture@example.com", activated_at=datetime.now(timezone.utc))
     db.session.add(admin)
     db.session.commit()
 
@@ -521,12 +528,13 @@ def test_admin_can_correct_and_approve(client, app, geo):
         json={"action": "approve", "corrections": [{"candidate_id": candidate_id, "votes_corrected": 500}]},
         headers=_auth_headers(admin_token),
     )
-    assert review.status_code == 200
-    body = review.get_json()
-    assert body["status"] == "manually_approved"
-    corrected = next(v for v in body["vote_records"] if v["candidate_id"] == candidate_id)
-    assert corrected["effective_votes"] == 500
-    assert corrected["manually_overridden"] is True
+    assert review.status_code == 400
+    assert "can no longer correct vote figures" in review.get_json()["error"]
+
+    after = client.get(f"/api/submissions/{submission_id}", headers=_auth_headers(admin_token)).get_json()
+    assert after["status"] == "auto_approved"
+    untouched = next(v for v in after["vote_records"] if v["candidate_id"] == candidate_id)
+    assert untouched["votes_corrected"] is None and untouched["manually_overridden"] is False
 
 
 def test_agent_can_correct_votes_before_finalize(client, app, geo, monkeypatch):
@@ -697,7 +705,7 @@ def test_coordinator_can_still_resolve_a_legacy_pending_review_duplicate(client,
         db.session.commit()
         legacy_id = str(legacy.id)
 
-    admin = Agent(full_name="Admin", phone_number="+254700009997", role="admin", email="admin3.fixture@example.com")
+    admin = Agent(full_name="Admin", phone_number="+254700009997", role="admin", email="admin3.fixture@example.com", activated_at=datetime.now(timezone.utc))
     db.session.add(admin)
     db.session.commit()
     otp_req = client.post("/api/auth/agents/otp/request", json={"phone_number": "+254700009997"})
@@ -780,7 +788,7 @@ def test_flagged_submissions_still_count_toward_tally_but_show_in_discrepancies_
             return str(station.id)
 
     def upload_and_finalize(mock_service, phone, station_id):
-        token, position_id = _login_agent(client, app, phone=phone, geo=geo)
+        token, position_id = _login_agent(client, app, phone=phone, geo=geo, station_id=station_id)
         monkeypatch.setattr(extraction_api, "get_extraction_service", lambda backend: mock_service)
         image = io.BytesIO(fake_image_bytes().read() + phone.encode())
         resp = client.post(
@@ -801,7 +809,7 @@ def test_flagged_submissions_still_count_toward_tally_but_show_in_discrepancies_
     from app.extensions import db
     from app.models import Agent
 
-    admin = Agent(full_name="Admin", phone_number="+254700009998", role="admin", email="admin2.fixture@example.com")
+    admin = Agent(full_name="Admin", phone_number="+254700009998", role="admin", email="admin2.fixture@example.com", activated_at=datetime.now(timezone.utc))
     db.session.add(admin)
     db.session.commit()
     otp_req = client.post("/api/auth/agents/otp/request", json={"phone_number": "+254700009998"})

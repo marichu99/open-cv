@@ -1,9 +1,15 @@
+from datetime import datetime, timezone
+
+from tests.conftest import agent_signup, ensure_hierarchy
 from app.extensions import db
 from app.models import Agent
 
 
 def _login_agent(client, phone="+254722000111"):
-    reg = client.post("/api/auth/agents/register", json={"full_name": "J. Nyaboke", "phone_number": phone})
+    reg = client.post(
+        "/api/auth/agents/register",
+        json=agent_signup(ensure_hierarchy(client.application), full_name="J. Nyaboke", phone_number=phone),
+    )
     otp = reg.get_json()["debug_otp"]
     verify = client.post("/api/auth/agents/verify", json={"phone_number": phone, "code": otp})
     return verify.get_json()["access_token"], verify.get_json()["agent"]["id"]
@@ -11,7 +17,10 @@ def _login_agent(client, phone="+254722000111"):
 
 def _otp_login(client, app, *, full_name, phone_number, role, email):
     with app.app_context():
-        agent = Agent(full_name=full_name, phone_number=phone_number, role=role, email=email)
+        # Privileged accounts are inert until activated (Agent.effective_role);
+        # these fixtures stand in for already-approved staff.
+        agent = Agent(full_name=full_name, phone_number=phone_number, role=role, email=email,
+                      activated_at=datetime.now(timezone.utc))
         db.session.add(agent)
         db.session.commit()
 
@@ -22,10 +31,14 @@ def _otp_login(client, app, *, full_name, phone_number, role, email):
 
 
 def _login_campaign_manager(client, app):
-    return _otp_login(
-        client, app, full_name="Campaign Manager", phone_number="+254700008888",
-        role="campaign_manager", email="campaign.manager.fixture@example.com",
-    )
+    """Signs in as the campaign manager every test agent registers under
+    (see conftest.ensure_hierarchy) — a campaign manager only sees and
+    assigns their own agents."""
+    ensure_hierarchy(app)
+    otp_req = client.post("/api/auth/agents/otp/request", json={"phone_number": "+254700005551"})
+    code = otp_req.get_json()["debug_otp"]
+    verify = client.post("/api/auth/agents/verify", json={"phone_number": "+254700005551", "code": code})
+    return verify.get_json()["access_token"]
 
 
 def _login_coordinator(client, app):
